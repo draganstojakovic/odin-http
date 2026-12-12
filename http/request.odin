@@ -54,6 +54,7 @@ Request :: struct {
 	body_kind:   Body_Kind,
 	_body:       Body_State,
 	_conn:       ^Conn,
+	_alloc:      Allocator, // the per-request arena the strings above live in
 	_res:        ^Response, // set by serve_one; lets request_read see whether the head is already out
 }
 

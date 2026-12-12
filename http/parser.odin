@@ -138,6 +138,7 @@ parse_head :: proc(head: []byte, lim: ^Limits, req: ^Request, allocator: Allocat
 	text = text[:len(text) - 4] // CRLF CRLF
 	lines := strings.split(text, "\r\n", allocator)
 
+	req._alloc = allocator
 	headers_init(&req.headers, allocator)
 	headers_init(&req.trailers, allocator)
 
@@ -183,10 +184,10 @@ _parse_request_line :: proc(req: ^Request, line: string, allocator: Allocator) -
 	for i in 0 ..< len(target) {
 		if target[i] <= ' ' || target[i] >= 0x7f || target[i] == '#' {return .Bad_Request}
 	}
-	return _parse_target(req, target)
+	return _parse_target(req, target, allocator)
 }
 
-_parse_target :: proc(req: ^Request, target: string) -> Parse_Error {
+_parse_target :: proc(req: ^Request, target: string, allocator: Allocator) -> Parse_Error {
 	switch {
 	case target == "*":
 		if req.method != .OPTIONS {return .Bad_Request}
@@ -202,7 +203,7 @@ _parse_target :: proc(req: ^Request, target: string) -> Parse_Error {
 
 	case target[0] == '/':
 		req.target_form = .Origin
-		return _split_path_query(req, target)
+		return _split_path_query(req, target, allocator)
 
 	case:
 		// absolute-form: scheme "://" authority [path-abempty] ["?" query]
@@ -223,18 +224,18 @@ _parse_target :: proc(req: ^Request, target: string) -> Parse_Error {
 			if len(tail) > 0 {req.raw_query = tail[1:]}
 			return .None
 		}
-		return _split_path_query(req, tail)
+		return _split_path_query(req, tail, allocator)
 	}
 }
 
-_split_path_query :: proc(req: ^Request, s: string) -> Parse_Error {
+_split_path_query :: proc(req: ^Request, s: string, allocator: Allocator) -> Parse_Error {
 	q := strings.index_byte(s, '?')
 	if q < 0 {
 		req.raw_path = s
 	} else {
 		req.raw_path, req.raw_query = s[:q], s[q + 1:]
 	}
-	p, ok := percent_decode(req.raw_path)
+	p, ok := percent_decode(req.raw_path, allocator)
 	if !ok {return .Bad_Request}
 	req.path = p
 	return .None

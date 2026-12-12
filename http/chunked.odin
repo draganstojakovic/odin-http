@@ -220,7 +220,7 @@ request_read :: proc(req: ^Request, buf: []byte) -> (n: int, err: Parse_Error) {
 			}
 			name, value, ok := parse_header_line(string(line))
 			if !ok {return 0, .Bad_Request}
-			a := req.trailers.list.allocator
+			a := req._alloc
 			_headers_push(&req.trailers, strings.clone(name, a), strings.clone(value, a))
 		}
 	}
@@ -231,8 +231,12 @@ req_remaining_budget :: proc(c: ^Conn, b: ^Body_State) -> int {
 }
 
 // Read the whole decoded body (bounded by `max_body_bytes`).
-request_read_body :: proc(req: ^Request, allocator := context.temp_allocator) -> (body: []byte, err: Parse_Error) {
+// The body lives in `allocator`, by default the request's arena (valid until the handler returns).
+request_read_body :: proc(req: ^Request, allocator := Allocator{}) -> (body: []byte, err: Parse_Error) {
 	if req.body_kind == .None {return nil, .None}
+	allocator := allocator
+	if allocator.procedure == nil {allocator = req._alloc}
+	if allocator.procedure == nil {allocator = context.temp_allocator}
 	out := make([dynamic]byte, 0, min(req._body.remaining, 64 * 1024), allocator)
 	tmp: [4096]byte
 	for {

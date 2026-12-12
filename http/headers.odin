@@ -7,10 +7,12 @@ Header :: struct {
 }
 
 // Ordered, case-insensitive, multi-value header list.
-// shortcut: set/add clone into the list's allocator and destroy only frees the list; use a
-// per-request arena (the server does) or free the strings yourself. Upgrade when headers must outlive a request.
+// Ownership: `headers_add`/`headers_set` clone name and value into the list's allocator (context.allocator when
+// the Headers was never initialised); `headers_delete`/`headers_destroy` free those clones. Headers produced by the
+// parser (Request.headers/trailers) borrow from the request arena instead and must not be destroyed one by one.
 Headers :: struct {
-	list: [dynamic]Header,
+	list:     [dynamic]Header,
+	borrowed: bool, // strings belong to an arena (set by the parser), so delete/destroy free only the list
 }
 
 headers_init :: proc(h: ^Headers, allocator := context.allocator) {
@@ -18,8 +20,16 @@ headers_init :: proc(h: ^Headers, allocator := context.allocator) {
 }
 
 headers_destroy :: proc(h: ^Headers) {
+	if !h.borrowed {
+		for e in h.list {_free_header(h, e)}
+	}
 	delete(h.list)
 	h.list = nil
+}
+
+_free_header :: proc(h: ^Headers, e: Header) {
+	delete(e.name, h.list.allocator)
+	delete(e.value, h.list.allocator)
 }
 
 // First value for `name`.
@@ -38,8 +48,12 @@ headers_has :: proc(h: Headers, name: string) -> bool {
 }
 
 // Every value for `name`, in order.
-headers_get_all :: proc(h: Headers, name: string, allocator := context.temp_allocator) -> []string {
-	out := make([dynamic]string, allocator)
+// The result lives in `allocator`, by default the Headers' own allocator (the request arena for request headers).
+headers_get_all :: proc(h: Headers, name: string, allocator := Allocator{}) -> []string {
+	a := allocator
+	if a.procedure == nil {a = h.list.allocator}
+	if a.procedure == nil {a = context.temp_allocator}
+	out := make([dynamic]string, a)
 	for e in h.list {
 		if strings.equal_fold(e.name, name) {
 			append(&out, e.value)
@@ -51,6 +65,7 @@ headers_get_all :: proc(h: Headers, name: string, allocator := context.temp_allo
 // Append a value, keeping existing ones (e.g. Set-Cookie).
 headers_add :: proc(h: ^Headers, name, value: string) {
 	a := h.list.allocator
+	if a.procedure == nil {a = context.allocator} // zero-value Headers: never hand out empty strings
 	append(&h.list, Header{strings.clone(name, a), strings.clone(value, a)})
 }
 
@@ -64,6 +79,7 @@ headers_set :: proc(h: ^Headers, name, value: string) {
 headers_delete :: proc(h: ^Headers, name: string) -> (removed: int) {
 	for i := len(h.list) - 1; i >= 0; i -= 1 {
 		if strings.equal_fold(h.list[i].name, name) {
+			if !h.borrowed {_free_header(h, h.list[i])}
 			ordered_remove(&h.list, i)
 			removed += 1
 		}
@@ -73,6 +89,7 @@ headers_delete :: proc(h: ^Headers, name: string) -> (removed: int) {
 
 // Append without copying; strings must outlive the headers (parser use).
 _headers_push :: proc(h: ^Headers, name, value: string) {
+	h.borrowed = true
 	append(&h.list, Header{name, value})
 }
 

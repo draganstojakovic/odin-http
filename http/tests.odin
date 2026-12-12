@@ -652,6 +652,11 @@ net_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
 			response_write_chunk(res, transmute([]byte)string("x"))
 			time.sleep(10 * time.Millisecond)
 		}
+	case "/freetemp": // the standard per-iteration idiom must not touch the request's memory
+		free_all(context.temp_allocator)
+		junk := make([]byte, 256, context.temp_allocator)
+		for &b in junk {b = 'Z'}
+		response_write_string(res, req.path)
 	case "/echo":
 		body, err := request_read_body(req)
 		if err != .None {
@@ -1078,5 +1083,66 @@ test_tcp_server_restartable :: proc(t: ^testing.T) {
 		net.close(sock)
 		testing.expect(t, shutdown(&ts.srv, 2 * time.Second))
 	}
+	free_all(context.temp_allocator)
+}
+
+// ---- memory safety -----------------------------------------------------------------------------
+
+@(test)
+test_headers_ownership :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	{
+		context.allocator = mem.tracking_allocator(&track)
+		h: Headers
+		headers_init(&h)
+		headers_add(&h, "A", "1")
+		headers_add(&h, "B", "2")
+		headers_set(&h, "A", "3")
+		headers_delete(&h, "B")
+		headers_destroy(&h)
+
+		z: Headers // never initialised: must still store real copies, not empty strings
+		headers_add(&z, "X", "y")
+		testing.expect_value(t, z.list[0].name, "X")
+		testing.expect_value(t, z.list[0].value, "y")
+		headers_destroy(&z)
+	}
+	testing.expectf(t, len(track.allocation_map) == 0, "%d leaked allocations", len(track.allocation_map))
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+test_percent_decode_uses_given_allocator :: proc(t: ^testing.T) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena)
+	defer mem.dynamic_arena_destroy(&arena)
+	lim := DEFAULT_LIMITS
+	io := new(Mem_IO, context.temp_allocator)
+	io.input = transmute([]byte)string("GET /a%20b HTTP/1.1\r\nHost: a\r\n\r\n")
+	rd: Reader
+	reader_init(&rd, mem_read, io, context.temp_allocator)
+	req: Request
+	// context.temp_allocator is poisoned: any use of it would crash the test or leak into it
+	saved := context.temp_allocator
+	context.temp_allocator = mem.panic_allocator()
+	err := read_request(&rd, &lim, &req, mem.dynamic_arena_allocator(&arena))
+	context.temp_allocator = saved
+	testing.expect_value(t, err, Parse_Error.None)
+	testing.expect_value(t, req.path, "/a b")
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_handler_may_free_temp_allocator :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	sock := dial(&ts)
+	send_str(sock, "GET /freetemp HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	out := recv_response(sock)
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\n/freetemp"))
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
 	free_all(context.temp_allocator)
 }

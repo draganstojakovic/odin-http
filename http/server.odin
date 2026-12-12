@@ -233,7 +233,6 @@ _worker_main :: proc(t: ^thread.Thread) {
 	mem.dynamic_arena_init(&arena, s.allocator, s.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	alloc := mem.dynamic_arena_allocator(&arena)
-	context.temp_allocator = alloc // anything using temp memory during a request lands in the arena
 
 	for {
 		sock, ok := _next_conn(s)
@@ -376,6 +375,7 @@ _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 		io.valid, io.in_body = false, false
 		keep = serve_one(&c, s.handler, alloc)
 		mem.free_all(alloc)
+		free_all(context.temp_allocator) // handlers may use temp memory freely; it never carries over
 		if sync.atomic_load(&s._stopping) {break}
 	}
 
