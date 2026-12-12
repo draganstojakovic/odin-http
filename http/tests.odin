@@ -1,8 +1,12 @@
 #+test
 package http
 
+import "core:mem"
+import "core:net"
 import "core:strings"
+import "core:sync"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -573,4 +577,304 @@ test_http_date :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	s := http_date(time.unix(784111777, 0), context.temp_allocator)
 	testing.expect_value(t, s, "Sun, 06 Nov 1994 08:49:37 GMT")
+}
+
+// ---- TCP integration ---------------------------------------------------------------------------
+
+net_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
+	if ctr := cast(^int)ctx; ctr != nil {sync.atomic_add(ctr, 1)}
+	switch req.path {
+	case "/slow":
+		time.sleep(400 * time.Millisecond)
+		response_write_string(res, "slow-done")
+	case "/stream":
+		for _ in 0 ..< 3 {
+			response_write_chunk(res, transmute([]byte)string("x"))
+			time.sleep(10 * time.Millisecond)
+		}
+	case "/echo":
+		body, err := request_read_body(req)
+		if err != .None {
+			res.status = .Bad_Request
+			return
+		}
+		response_write(res, body)
+	case:
+		response_write_string(res, "hello")
+	}
+}
+
+Test_Server :: struct {
+	srv:     Server,
+	hits:    int,
+	address: net.Endpoint,
+}
+
+start_test_server :: proc(ts: ^Test_Server, configure: proc(s: ^Server) = nil) {
+	server_init(&ts.srv, Handler{net_handler, &ts.hits})
+	ts.srv.worker_count = 3
+	ts.srv.idle_timeout = 600 * time.Millisecond
+	if configure != nil {configure(&ts.srv)}
+	err := server_start(&ts.srv, net.Endpoint{net.IP4_Loopback, 0})
+	assert(err == nil)
+	ts.address = server_endpoint(&ts.srv)
+}
+
+dial :: proc(ts: ^Test_Server) -> net.TCP_Socket {
+	sock, err := net.dial_tcp(ts.address)
+	assert(err == nil)
+	net.set_option(sock, .Receive_Timeout, 2 * time.Second)
+	return sock
+}
+
+send_str :: proc(sock: net.TCP_Socket, s: string) {
+	net.send_tcp(sock, transmute([]byte)s)
+}
+
+// Read one complete response (Content-Length or chunked framing) or until EOF/timeout.
+recv_response :: proc(sock: net.TCP_Socket, allocator := context.temp_allocator) -> string {
+	acc := make([dynamic]byte, allocator)
+	buf: [1024]byte
+	for {
+		s := string(acc[:])
+		if i := strings.index(s, "\r\n\r\n"); i >= 0 {
+			body := s[i + 4:]
+			if strings.contains(s[:i], "Transfer-Encoding: chunked") {
+				if strings.has_suffix(body, "0\r\n\r\n") {break}
+			} else if j := strings.index(s[:i], "Content-Length: "); j >= 0 {
+				rest := s[j + 16:]
+				n, _ := _parse_digits(rest[:strings.index_byte(rest, '\r')])
+				if len(body) >= n {break}
+			} else if strings.has_prefix(s, "HTTP/1.1 204") {
+				break
+			}
+		}
+		n, err := net.recv_tcp(sock, buf[:])
+		if n <= 0 || err != nil {break}
+		append(&acc, ..buf[:n])
+	}
+	return string(acc[:])
+}
+
+// Run `body` with a leak/bad-free-checked allocator wrapped around the server.
+with_tracking :: proc(t: ^testing.T, body: proc(t: ^testing.T), loc := #caller_location) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	{
+		context.allocator = mem.tracking_allocator(&track)
+		body(t)
+	}
+	testing.expectf(t, len(track.allocation_map) == 0, "%d leaked allocations", len(track.allocation_map), loc = loc)
+	testing.expectf(t, len(track.bad_free_array) == 0, "%d bad frees", len(track.bad_free_array), loc = loc)
+}
+
+@(test)
+test_tcp_keepalive_and_shutdown_no_leaks :: proc(t: ^testing.T) {
+	with_tracking(t, proc(t: ^testing.T) {
+		ts: Test_Server
+		start_test_server(&ts)
+		sock := dial(&ts)
+		for _ in 0 ..< 3 {
+			send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+			out := recv_response(sock)
+			expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+			expect_contains(t, out, "\r\n\r\nhello")
+		}
+		testing.expect_value(t, ts.hits, 3) // same connection served all three
+		send_str(sock, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n")
+		expect_contains(t, recv_response(sock), "\r\n\r\nabc")
+		net.close(sock)
+		testing.expect(t, shutdown(&ts.srv, 2 * time.Second))
+		free_all(context.temp_allocator)
+	})
+}
+
+@(test)
+test_tcp_pipelined_requests :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	sock := dial(&ts)
+	send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /a HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	out := recv_response(sock) // may or may not include the second response yet
+	if strings.count(out, "hello") < 2 {out = concat3(out, recv_response(sock), "", "")}
+	testing.expect_value(t, strings.count(out, "hello"), 2)
+	expect_contains(t, out, "Connection: close\r\n")
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_protocol_errors :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	for c in ([]string{
+		"GET / HTTP/1.1\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\nx",
+		"GET / HTTP/3.0\r\nHost: x\r\n\r\n",
+	}) {
+		sock := dial(&ts)
+		send_str(sock, c)
+		out := recv_response(sock)
+		testing.expect(t, strings.has_prefix(out, "HTTP/1.1 400") || strings.has_prefix(out, "HTTP/1.1 505"))
+		// server closes: next read is EOF
+		buf: [16]byte
+		n, _ := net.recv_tcp(sock, buf[:])
+		testing.expect_value(t, n, 0)
+		net.close(sock)
+	}
+	testing.expect_value(t, ts.hits, 0)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_timeouts :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {
+		s.read_header_timeout = 300 * time.Millisecond
+		s.idle_timeout = 300 * time.Millisecond
+	})
+	// slowloris: partial head -> 408
+	sock := dial(&ts)
+	send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\n")
+	expect_status(t, recv_response(sock), "HTTP/1.1 408 Request Timeout\r\n")
+	net.close(sock)
+
+	// idle keep-alive connection is closed silently after idle_timeout
+	sock = dial(&ts)
+	send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	expect_status(t, recv_response(sock), "HTTP/1.1 200 OK")
+	buf: [16]byte
+	start := time.tick_now()
+	n, _ := net.recv_tcp(sock, buf[:])
+	testing.expect_value(t, n, 0)
+	testing.expect(t, time.tick_diff(start, time.tick_now()) < 1500 * time.Millisecond)
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_graceful_shutdown_drains_inflight :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	idle := dial(&ts)
+	send_str(idle, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	recv_response(idle) // now an idle keep-alive connection
+
+	busy := dial(&ts)
+	send_str(busy, "GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+	time.sleep(100 * time.Millisecond) // handler running
+
+	start := time.tick_now()
+	clean := shutdown(&ts.srv, 3 * time.Second)
+	elapsed := time.tick_diff(start, time.tick_now())
+	testing.expect(t, clean)
+	testing.expect(t, elapsed < 2 * time.Second)
+
+	out := recv_response(busy)
+	expect_contains(t, out, "slow-done")
+	expect_contains(t, out, "Connection: close\r\n") // told the client it is going away
+	buf: [8]byte
+	n, _ := net.recv_tcp(idle, buf[:])
+	testing.expect_value(t, n, 0)
+	net.close(idle)
+	net.close(busy)
+	// listener is gone
+	_, err := net.dial_tcp(ts.address)
+	testing.expect(t, err != nil)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_shutdown_timeout_forces_close :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {s.read_timeout = 10 * time.Second})
+	sock := dial(&ts)
+	send_str(sock, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nab") // body never completes
+	time.sleep(100 * time.Millisecond)
+	clean := shutdown(&ts.srv, 200 * time.Millisecond)
+	testing.expect(t, !clean)
+	net.close(sock)
+}
+
+@(test)
+test_tcp_streaming_response :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	sock := dial(&ts)
+	send_str(sock, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n")
+	out := recv_response(sock)
+	expect_contains(t, out, "Transfer-Encoding: chunked\r\n")
+	testing.expect(t, strings.has_suffix(out, "1\r\nx\r\n1\r\nx\r\n1\r\nx\r\n0\r\n\r\n"))
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+// Memory must stay flat across many keep-alive requests (per-request arena reset).
+@(test)
+test_tcp_memory_flat_over_many_requests :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+
+	ts: Test_Server
+	start_test_server(&ts)
+	sock := dial(&ts)
+	req := "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n"
+	payload := strings.repeat("p", 1000)
+	full := strings.concatenate({req, payload})
+	mark: i64
+	for i in 0 ..< 1500 {
+		send_str(sock, full)
+		out := recv_response(sock)
+		if !strings.has_prefix(out, "HTTP/1.1 200") {
+			testing.fail_now(t, "request failed")
+		}
+		if i == 100 {
+			mark = sync.atomic_load(&track.current_memory_allocated)
+		}
+		if i % 100 == 0 {free_all(context.temp_allocator)}
+	}
+	now := sync.atomic_load(&track.current_memory_allocated)
+	testing.expectf(t, now - mark < 4096, "memory grew from %d to %d", mark, now)
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+	delete(payload)
+	delete(full)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+@(test)
+test_tcp_concurrent_clients_bounded_pool :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {s.worker_count = 2})
+	Ctx :: struct {ts: ^Test_Server, ok: int}
+	ctxs: [6]Ctx
+	threads: [6]^thread.Thread
+	for &c, i in ctxs {
+		c.ts = &ts
+		threads[i] = thread.create(proc(th: ^thread.Thread) {
+			c := cast(^Ctx)th.data
+			sock := dial(c.ts)
+			defer net.close(sock)
+			send_str(sock, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+			if strings.contains(recv_response(sock), "slow-done") {sync.atomic_add(&c.ok, 1)}
+		})
+		threads[i].data = &c
+		thread.start(threads[i])
+	}
+	for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	for c in ctxs {testing.expect_value(t, c.ok, 1)}
+	testing.expect_value(t, ts.hits, 6)
+	shutdown(&ts.srv, 2 * time.Second)
 }

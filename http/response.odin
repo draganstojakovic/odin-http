@@ -2,6 +2,7 @@ package http
 
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:time"
 
 // What a handler fills in. Header strings are cloned into the per-request allocator.
@@ -73,7 +74,7 @@ _build_head :: proc(res: ^Response, framing: Framing, body_len: int) -> []byte {
 		if _, ok := _parse_digits(user_cl); !ok {has_user_cl = false}
 	}
 
-	if !req.keep_alive || res._conn.force_close || headers_has_token(res.headers, "connection", "close") ||
+	if !req.keep_alive || _conn_stopping(res._conn) || headers_has_token(res.headers, "connection", "close") ||
 	   framing == .Until_Close || !request_body_reusable(req) {
 		res._close = true
 	}
@@ -190,4 +191,8 @@ http_date :: proc(t: time.Time, allocator: Allocator) -> string {
 	y, m, d := time.date(t)
 	hh, mm, ss := time.clock(t)
 	return fmt.aprintf("%s, %02d %s %04d %02d:%02d:%02d GMT", days[int(time.weekday(t))], d, months[int(m) - 1], y, hh, mm, ss, allocator = allocator)
+}
+
+_conn_stopping :: proc(c: ^Conn) -> bool {
+	return c.stopping != nil && sync.atomic_load(c.stopping)
 }

@@ -1,6 +1,10 @@
 package http
 
+import "core:mem"
 import "core:net"
+import "core:sync"
+import "core:thread"
+import "core:time"
 
 Handler_Proc :: #type proc(ctx: rawptr, req: ^Request, res: ^Response)
 
@@ -18,7 +22,7 @@ Conn :: struct {
 	write_proc:  Write_Proc,
 	io:          rawptr,
 	limits:      Limits,
-	force_close: bool, // set while the server is shutting down
+	stopping:    ^bool, // atomic flag owned by the server; nil when unused (tests)
 	remote:      net.Endpoint,
 }
 
@@ -45,4 +49,284 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 	if response_end(&res) != .None {return false}
 	if res._close || res._close_delimited {return false}
 	return request_drain(&req, c.limits.max_drain_bytes)
+}
+
+// ---- server ------------------------------------------------------------------------------------
+
+// Configure by assigning fields after `server_init` and before `server_start`.
+Server :: struct {
+	using limits:        Limits,
+	read_header_timeout: time.Duration, // whole request head, from its first byte
+	read_timeout:        time.Duration, // each wait for body bytes
+	write_timeout:       time.Duration, // each send
+	idle_timeout:        time.Duration, // keep-alive socket waiting for the next request
+	worker_count:        int, // fixed number of handler threads (one connection each at a time)
+	max_pending:         int, // accepted-but-unserved connections before accept() backs off
+
+	handler:             Handler,
+	allocator:           Allocator,
+
+	_listener:           net.TCP_Socket,
+	_endpoint:           net.Endpoint,
+	_stopping:           bool,
+	_live_workers:       int,
+	_started:            bool,
+	_mu:                 sync.Mutex,
+	_not_empty:          sync.Cond,
+	_not_full:           sync.Cond,
+	_queue:              [dynamic]net.TCP_Socket,
+	_active:             [dynamic]net.TCP_Socket,
+	_workers:            [dynamic]^thread.Thread,
+	_acceptor:           ^thread.Thread,
+}
+
+server_init :: proc(s: ^Server, handler: Handler, allocator := context.allocator) {
+	s^ = {}
+	s.limits = DEFAULT_LIMITS
+	s.read_header_timeout = 10 * time.Second
+	s.read_timeout = 30 * time.Second
+	s.write_timeout = 30 * time.Second
+	s.idle_timeout = 5 * time.Second
+	s.worker_count = 8
+	s.max_pending = 128
+	s.handler = handler
+	s.allocator = allocator
+}
+
+// Address actually bound (useful when started on port 0).
+server_endpoint :: proc(s: ^Server) -> net.Endpoint {
+	return s._endpoint
+}
+
+// Bind, then start the acceptor and the fixed worker pool. Returns immediately.
+server_start :: proc(s: ^Server, endpoint: net.Endpoint) -> net.Network_Error {
+	context.allocator = s.allocator
+	assert(!s._started && s.worker_count > 0 && s.max_pending > 0)
+
+	listener, err := net.listen_tcp(endpoint)
+	if err != nil {return err}
+	net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond) // lets accept() notice shutdown
+	s._listener = listener
+	s._endpoint, _ = net.bound_endpoint(listener)
+	s._started = true
+	s._queue = make([dynamic]net.TCP_Socket, 0, s.max_pending)
+	s._active = make([dynamic]net.TCP_Socket, 0, s.worker_count)
+	s._workers = make([dynamic]^thread.Thread, 0, s.worker_count)
+	s._live_workers = s.worker_count
+
+	for _ in 0 ..< s.worker_count {
+		t := thread.create(_worker_main)
+		t.data = s
+		append(&s._workers, t)
+		thread.start(t)
+	}
+	s._acceptor = thread.create(_acceptor_main)
+	s._acceptor.data = s
+	thread.start(s._acceptor)
+	return nil
+}
+
+// Stop accepting, let in-flight requests finish (idle keep-alive connections close at once), and join all
+// threads. After `timeout`, remaining sockets are shut down to unblock stuck I/O.
+// Returns true if everything finished on its own within `timeout`.
+shutdown :: proc(s: ^Server, timeout: time.Duration) -> (clean: bool) {
+	if !s._started {return true}
+	context.allocator = s.allocator
+	sync.atomic_store(&s._stopping, true)
+
+	thread.join(s._acceptor)
+	thread.destroy(s._acceptor)
+	net.close(s._listener)
+
+	sync.cond_broadcast(&s._not_empty)
+	deadline := time.tick_add(time.tick_now(), timeout)
+	clean = true
+	for sync.atomic_load(&s._live_workers) > 0 {
+		if time.tick_diff(time.tick_now(), deadline) <= 0 {
+			clean = false
+			sync.mutex_lock(&s._mu)
+			for sock in s._active {net.shutdown(sock, .Both)}
+			for sock in s._queue {net.shutdown(sock, .Both)}
+			sync.mutex_unlock(&s._mu)
+			break
+		}
+		sync.cond_broadcast(&s._not_empty)
+		time.sleep(2 * time.Millisecond)
+	}
+	for t in s._workers {
+		thread.join(t)
+		thread.destroy(t)
+	}
+	delete(s._workers)
+	delete(s._queue)
+	delete(s._active)
+	s._started = false
+	return
+}
+
+_accept_error_transient :: proc(e: net.Accept_Error) -> bool {
+	#partial switch e {
+	case .Timeout, .Would_Block, .Interrupted, .Aborted: return true
+	}
+	return false
+}
+
+_acceptor_main :: proc(t: ^thread.Thread) {
+	s := cast(^Server)t.data
+	context.allocator = s.allocator
+	for !sync.atomic_load(&s._stopping) {
+		client, src, err := net.accept_tcp(s._listener)
+		if err != nil {
+			if !_accept_error_transient(err) {time.sleep(10 * time.Millisecond)}
+			continue
+		}
+		_ = src
+		sync.mutex_lock(&s._mu)
+		for len(s._queue) >= s.max_pending && !sync.atomic_load(&s._stopping) {
+			sync.cond_wait_with_timeout(&s._not_full, &s._mu, 100 * time.Millisecond)
+		}
+		if sync.atomic_load(&s._stopping) && len(s._queue) >= s.max_pending {
+			sync.mutex_unlock(&s._mu)
+			net.close(client)
+			break
+		}
+		append(&s._queue, client)
+		sync.mutex_unlock(&s._mu)
+		sync.cond_signal(&s._not_empty)
+	}
+}
+
+_next_conn :: proc(s: ^Server) -> (sock: net.TCP_Socket, ok: bool) {
+	sync.mutex_lock(&s._mu)
+	defer sync.mutex_unlock(&s._mu)
+	for len(s._queue) == 0 {
+		if sync.atomic_load(&s._stopping) {return {}, false}
+		sync.cond_wait_with_timeout(&s._not_empty, &s._mu, 100 * time.Millisecond)
+	}
+	sock = s._queue[0]
+	ordered_remove(&s._queue, 0)
+	append(&s._active, sock)
+	sync.cond_signal(&s._not_full)
+	return sock, true
+}
+
+_worker_main :: proc(t: ^thread.Thread) {
+	s := cast(^Server)t.data
+	context.allocator = s.allocator
+	defer sync.atomic_sub(&s._live_workers, 1)
+
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, s.allocator, s.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	alloc := mem.dynamic_arena_allocator(&arena)
+	context.temp_allocator = alloc // anything using temp memory during a request lands in the arena
+
+	for {
+		sock, ok := _next_conn(s)
+		if !ok {break}
+		_serve_socket(s, sock, alloc)
+		sync.mutex_lock(&s._mu)
+		for a, i in s._active {
+			if a == sock {unordered_remove(&s._active, i);break}
+		}
+		sync.mutex_unlock(&s._mu)
+	}
+}
+
+Sock_IO :: struct {
+	s:       ^Server,
+	sock:    net.TCP_Socket,
+	phase:   Phase,
+	valid:   bool,
+	started: time.Tick,
+	cur:     time.Duration,
+}
+
+_set_recv_timeout :: proc(io: ^Sock_IO, d: time.Duration) {
+	if d != io.cur {
+		net.set_option(io.sock, .Receive_Timeout, d)
+		io.cur = d
+	}
+}
+
+_sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) {
+	io := cast(^Sock_IO)rawio
+	s := io.s
+	if !io.valid || io.phase != phase {
+		io.phase, io.valid, io.started = phase, true, time.tick_now()
+	}
+	limit: time.Duration
+	switch phase {
+	case .Idle: limit = s.idle_timeout
+	case .Head: limit = s.read_header_timeout
+	case .Body: limit = s.read_timeout
+	}
+	for {
+		stopping := sync.atomic_load(&s._stopping)
+		slice := 250 * time.Millisecond
+		if limit > 0 {
+			remaining := limit - time.tick_diff(io.started, time.tick_now())
+			if remaining <= 0 {return 0, .Timeout}
+			slice = min(slice, remaining)
+		}
+		if phase == .Idle && stopping {slice = 5 * time.Millisecond} // one last look for a request already sent
+		slice = max(slice, time.Millisecond)
+		_set_recv_timeout(io, slice)
+
+		n, err := net.recv_tcp(io.sock, buf)
+		switch err {
+		case .None:
+			if phase == .Body {io.started = time.tick_now()}
+			return n, .None
+		case .Timeout, .Would_Block, .Interrupted:
+			if phase == .Idle && stopping {return 0, .Closed}
+		case .Connection_Closed, .Not_Connected:
+			return 0, .Closed
+		case .Network_Unreachable, .Insufficient_Resources, .Invalid_Argument, .Unknown:
+			return 0, .Other
+		}
+	}
+}
+
+_sock_write :: proc(rawio: rawptr, data: []byte) -> Write_Error {
+	io := cast(^Sock_IO)rawio
+	_, err := net.send_tcp(io.sock, data)
+	#partial switch err {
+	case .None: return .None
+	case .Timeout: return .Timeout
+	case .Connection_Closed, .Not_Connected: return .Closed
+	case: return .Other
+	}
+}
+
+_serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
+	io := Sock_IO{s = s, sock = sock, cur = -1}
+	if s.write_timeout > 0 {net.set_option(sock, .Send_Timeout, s.write_timeout)}
+
+	c: Conn
+	reader_init(&c.rd, _sock_read, &io, s.allocator)
+	defer reader_destroy(&c.rd)
+	c.write_proc = _sock_write
+	c.io = &io
+	c.limits = s.limits
+	c.stopping = &s._stopping
+	c.remote, _ = net.peer_endpoint(sock)
+
+	keep := true
+	for keep {
+		io.valid = false
+		keep = serve_one(&c, s.handler, alloc)
+		mem.free_all(alloc)
+		if sync.atomic_load(&s._stopping) {break}
+	}
+
+	// Half-close and swallow a little leftover input so an early error response is not lost to a TCP reset.
+	net.shutdown(sock, .Send)
+	net.set_option(sock, .Receive_Timeout, 100 * time.Millisecond)
+	junk: [1024]byte
+	for _ in 0 ..< 64 {
+		n, err := net.recv_tcp(sock, junk[:])
+		if n <= 0 || err != nil {break}
+	}
+	net.close(sock)
 }
