@@ -29,6 +29,20 @@ For the language server, add the same collection to your `ols.json`:
 
 This repo's own `example_app` imports the library the same way (`-collection:lib=.`).
 
+### Vendored installation (release archives)
+
+Each `v*` tag publishes `odin-http-<tag>.tar.gz`, `.zip` and `SHA256SUMS.txt` on the Releases page. Both archives unpack to a single `odin-http/` directory (sources, `LICENSE`, `README.md`, `SECURITY.md`):
+
+```sh
+sha256sum -c --ignore-missing SHA256SUMS.txt
+mkdir -p vendor && tar xzf odin-http-<tag>.tar.gz -C vendor   # or: unzip odin-http-<tag>.zip -d vendor
+odin build . -collection:vendor=vendor
+```
+
+```odin
+import http "vendor:odin-http"
+```
+
 ## Minimal server
 
 ```odin
