@@ -964,3 +964,119 @@ test_tcp_concurrent_clients_bounded_pool :: proc(t: ^testing.T) {
 	testing.expect_value(t, ts.hits, 6)
 	shutdown(&ts.srv, 2 * time.Second)
 }
+
+// ---- concurrency / I/O -------------------------------------------------------------------------
+
+// One worker, one idle keep-alive client: a newly accepted connection must not wait out idle_timeout.
+@(test)
+test_tcp_idle_keepalive_evicted_under_pressure :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {
+		s.worker_count = 1
+		s.idle_timeout = 5 * time.Second
+	})
+	a := dial(&ts)
+	send_str(a, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	expect_status(t, recv_response(a), "HTTP/1.1 200 OK")
+	// `a` now idles on the only worker
+	b := dial(&ts)
+	start := time.tick_now()
+	send_str(b, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	expect_status(t, recv_response(b), "HTTP/1.1 200 OK")
+	testing.expect(t, time.tick_diff(start, time.tick_now()) < 2 * time.Second)
+	net.close(a)
+	net.close(b)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+// A client trickling bytes after the response must not pin the only worker in the lingering close.
+@(test)
+test_tcp_post_close_drain_is_bounded :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {s.worker_count = 1})
+	a := dial(&ts)
+	send_str(a, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	expect_status(t, recv_response(a), "HTTP/1.1 200 OK")
+	Ctx :: struct {sock: net.TCP_Socket, stop: bool}
+	ctx := Ctx{sock = a}
+	th := thread.create_and_start_with_data(&ctx, proc(p: rawptr) {
+		c := cast(^Ctx)p
+		for !sync.atomic_load(&c.stop) {
+			send_str(c.sock, "x")
+			time.sleep(50 * time.Millisecond)
+		}
+	})
+	b := dial(&ts)
+	start := time.tick_now()
+	send_str(b, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	expect_status(t, recv_response(b), "HTTP/1.1 200 OK")
+	testing.expect(t, time.tick_diff(start, time.tick_now()) < 1500 * time.Millisecond)
+	sync.atomic_store(&ctx.stop, true)
+	thread.join(th)
+	thread.destroy(th)
+	net.close(a)
+	net.close(b)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+Blast_Ctx :: struct {
+	err: Write_Error, // result of the first failing chunk write
+	done: bool,
+}
+
+blast_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
+	b := cast(^Blast_Ctx)ctx
+	chunk := make([]byte, 64 * 1024, context.temp_allocator)
+	for _ in 0 ..< 4000 { // 250 MiB: far beyond any socket buffer
+		if e := response_write_chunk(res, chunk); e != .None {
+			sync.atomic_store(&b.err, e)
+			break
+		}
+	}
+	sync.atomic_store(&b.done, true)
+}
+
+// Slow-read: a client draining ~10 B/s must be cut off by the total write deadline, not pin the worker.
+@(test)
+test_tcp_slow_reader_cut_off :: proc(t: ^testing.T) {
+	bc: Blast_Ctx
+	srv: Server
+	server_init(&srv, Handler{blast_handler, &bc})
+	srv.worker_count = 1
+	srv.write_timeout = 300 * time.Millisecond
+	testing.expect(t, server_start(&srv, net.Endpoint{net.IP4_Loopback, 0}) == nil)
+	sock, derr := net.dial_tcp(server_endpoint(&srv))
+	testing.expect(t, derr == nil)
+	send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+	buf: [1]byte
+	start := time.tick_now()
+	for !sync.atomic_load(&bc.done) && time.tick_diff(start, time.tick_now()) < 8 * time.Second {
+		net.recv_tcp(sock, buf[:])
+		time.sleep(100 * time.Millisecond)
+	}
+	testing.expect(t, sync.atomic_load(&bc.done))
+	testing.expect_value(t, sync.atomic_load(&bc.err), Write_Error.Timeout)
+	net.close(sock)
+	shutdown(&srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_tcp_server_restartable :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts)
+	for i in 0 ..< 2 {
+		if i > 0 { // same Server value, no server_init
+			testing.expect(t, server_start(&ts.srv, net.Endpoint{net.IP4_Loopback, 0}) == nil)
+			ts.address = server_endpoint(&ts.srv)
+		}
+		sock := dial(&ts)
+		send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+		expect_status(t, recv_response(sock), "HTTP/1.1 200 OK")
+		net.close(sock)
+		testing.expect(t, shutdown(&ts.srv, 2 * time.Second))
+	}
+	free_all(context.temp_allocator)
+}

@@ -59,7 +59,7 @@ Server :: struct {
 	using limits:        Limits,
 	read_header_timeout: time.Duration, // whole request head, from its first byte
 	read_timeout:        time.Duration, // each wait for body bytes; also the grace before the min body rate (1 KiB/s) applies
-	write_timeout:       time.Duration, // each send
+	write_timeout:       time.Duration, // grace before the min write rate (1 KiB/s) applies, per 16 KiB piece
 	idle_timeout:        time.Duration, // keep-alive socket waiting for the next request
 	worker_count:        int, // fixed number of handler threads (one connection each at a time)
 	max_pending:         int, // accepted-but-unserved connections before accept() backs off
@@ -70,6 +70,8 @@ Server :: struct {
 	_listener:           net.TCP_Socket,
 	_endpoint:           net.Endpoint,
 	_stopping:           bool,
+	_idle_free:          int, // workers blocked in _next_conn (guarded by _mu)
+	_evict:              int, // atomic: idle keep-alive connections that should be dropped for queued ones
 	_live_workers:       int,
 	_started:            bool,
 	_mu:                 sync.Mutex,
@@ -110,6 +112,9 @@ server_start :: proc(s: ^Server, endpoint: net.Endpoint) -> net.Network_Error {
 	s._listener = listener
 	s._endpoint, _ = net.bound_endpoint(listener)
 	s._started = true
+	sync.atomic_store(&s._stopping, false) // allows start after shutdown
+	sync.atomic_store(&s._evict, 0)
+	s._idle_free = 0
 	s._queue = make([dynamic]net.TCP_Socket, 0, s.max_pending)
 	s._active = make([dynamic]net.TCP_Socket, 0, s.worker_count)
 	s._workers = make([dynamic]^thread.Thread, 0, s.worker_count)
@@ -192,6 +197,8 @@ _acceptor_main :: proc(t: ^thread.Thread) {
 			break
 		}
 		append(&s._queue, client)
+		// nobody is free to take it: ask one idle keep-alive connection to give up its worker
+		if s._idle_free == 0 {sync.atomic_add(&s._evict, 1)}
 		sync.mutex_unlock(&s._mu)
 		sync.cond_signal(&s._not_empty)
 	}
@@ -200,12 +207,18 @@ _acceptor_main :: proc(t: ^thread.Thread) {
 _next_conn :: proc(s: ^Server) -> (sock: net.TCP_Socket, ok: bool) {
 	sync.mutex_lock(&s._mu)
 	defer sync.mutex_unlock(&s._mu)
+	s._idle_free += 1
 	for len(s._queue) == 0 {
-		if sync.atomic_load(&s._stopping) {return {}, false}
+		if sync.atomic_load(&s._stopping) {
+			s._idle_free -= 1
+			return {}, false
+		}
 		sync.cond_wait_with_timeout(&s._not_empty, &s._mu, 100 * time.Millisecond)
 	}
+	s._idle_free -= 1
 	sock = s._queue[0]
 	ordered_remove(&s._queue, 0)
+	if sync.atomic_load(&s._evict) > len(s._queue) {sync.atomic_store(&s._evict, len(s._queue))} // drop stale tokens
 	append(&s._active, sock)
 	sync.cond_signal(&s._not_full)
 	return sock, true
@@ -226,11 +239,13 @@ _worker_main :: proc(t: ^thread.Thread) {
 		sock, ok := _next_conn(s)
 		if !ok {break}
 		_serve_socket(s, sock, alloc)
+		// unregister before closing so a forced shutdown can never touch a reused fd number
 		sync.mutex_lock(&s._mu)
 		for a, i in s._active {
 			if a == sock {unordered_remove(&s._active, i);break}
 		}
 		sync.mutex_unlock(&s._mu)
+		net.close(sock)
 	}
 }
 
@@ -248,6 +263,9 @@ Sock_IO :: struct {
 
 // A body slower than this (after a read_timeout grace period) is cut off: stops 1-byte-per-interval slow-POST.
 MIN_BODY_RATE :: 1024 // bytes per second
+
+// An idle keep-alive connection is never evicted before this age, so quick follow-up requests still reuse it.
+IDLE_EVICT_FLOOR :: 250 * time.Millisecond
 
 _set_recv_timeout :: proc(io: ^Sock_IO, d: time.Duration) {
 	if d != io.cur {
@@ -280,6 +298,7 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 			slice = min(slice, remaining)
 		}
 		if phase == .Idle && stopping {slice = 5 * time.Millisecond} // one last look for a request already sent
+		if phase == .Idle {slice = min(slice, 50 * time.Millisecond)} // poll for eviction tokens
 		slice = max(slice, time.Millisecond)
 		_set_recv_timeout(io, slice)
 
@@ -296,7 +315,14 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 			}
 			return n, .None
 		case .Timeout, .Would_Block, .Interrupted:
-			if phase == .Idle && stopping {return 0, .Closed}
+			if phase == .Idle {
+				if stopping {return 0, .Closed}
+				if time.tick_diff(io.started, time.tick_now()) >= IDLE_EVICT_FLOOR {
+					if tok := sync.atomic_load(&s._evict); tok > 0 {
+						if _, won := sync.atomic_compare_exchange_strong(&s._evict, tok, tok - 1); won {return 0, .Closed}
+					}
+				}
+			}
 		case .Connection_Closed, .Not_Connected:
 			return 0, .Closed
 		case .Network_Unreachable, .Insufficient_Resources, .Invalid_Argument, .Unknown:
@@ -305,20 +331,36 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 	}
 }
 
+// Sends in 16 KiB pieces; each piece must sustain MIN_BODY_RATE once it has been pending longer than
+// write_timeout, so a reader draining a few bytes per interval cannot pin the worker (SO_SNDTIMEO is per syscall).
 _sock_write :: proc(rawio: rawptr, data: []byte) -> Write_Error {
 	io := cast(^Sock_IO)rawio
-	_, err := net.send_tcp(io.sock, data)
-	#partial switch err {
-	case .None: return .None
-	case .Timeout: return .Timeout
-	case .Connection_Closed, .Not_Connected: return .Closed
-	case: return .Other
+	limit := io.s.write_timeout
+	for rest := data; len(rest) > 0; {
+		piece := rest[:min(len(rest), 16 * 1024)]
+		start := time.tick_now()
+		for off := 0; off < len(piece); {
+			n, err := net.send_tcp(io.sock, piece[off:])
+			off += n
+			#partial switch err {
+			case .None:
+				if n == 0 {return .Other}
+			case .Timeout, .Would_Block, .Interrupted:
+				elapsed := time.tick_diff(start, time.tick_now())
+				if limit > 0 && elapsed > limit && i64(off) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {return .Timeout}
+			case .Connection_Closed, .Not_Connected: return .Closed
+			case: return .Other
+			}
+		}
+		rest = rest[len(piece):]
 	}
+	return .None
 }
 
 _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 	io := Sock_IO{s = s, sock = sock, cur = -1}
-	if s.write_timeout > 0 {net.set_option(sock, .Send_Timeout, s.write_timeout)}
+	net.set_option(sock, .Send_Timeout, 250 * time.Millisecond) // slice; the total deadline lives in _sock_write
+	net.set_option(sock, .TCP_Nodelay, true) // streamed chunks must not wait on Nagle + delayed ACK
 
 	c: Conn
 	reader_init(&c.rd, _sock_read, &io, s.allocator)
@@ -337,13 +379,15 @@ _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 		if sync.atomic_load(&s._stopping) {break}
 	}
 
-	// Half-close and swallow a little leftover input so an early error response is not lost to a TCP reset.
+	// Half-close and swallow a little leftover input (<= 100 ms, 64 KiB in total) so an early error response
+	// is not lost to a TCP reset, without letting a trickling client pin the worker.
 	net.shutdown(sock, .Send)
-	net.set_option(sock, .Receive_Timeout, 100 * time.Millisecond)
+	net.set_option(sock, .Receive_Timeout, 25 * time.Millisecond)
 	junk: [1024]byte
-	for _ in 0 ..< 64 {
+	start := time.tick_now()
+	for drained := 0; drained < 64 * 1024 && time.tick_diff(start, time.tick_now()) < 100 * time.Millisecond; {
 		n, err := net.recv_tcp(sock, junk[:])
 		if n <= 0 || err != nil {break}
+		drained += n
 	}
-	net.close(sock)
 }
