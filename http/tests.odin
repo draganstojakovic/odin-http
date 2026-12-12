@@ -927,11 +927,12 @@ test_tcp_memory_flat_over_many_requests :: proc(t: ^testing.T) {
 			testing.fail_now(t, "request failed")
 		}
 		if i == 100 {
-			mark = sync.atomic_load(&track.current_memory_allocated)
+			{sync.guard(&track.mutex); mark = track.current_memory_allocated}
 		}
 		if i % 100 == 0 {free_all(context.temp_allocator)}
 	}
-	now := sync.atomic_load(&track.current_memory_allocated)
+	now: i64
+	{sync.guard(&track.mutex); now = track.current_memory_allocated}
 	testing.expectf(t, now - mark < 4096, "memory grew from %d to %d", mark, now)
 	net.close(sock)
 	shutdown(&ts.srv, 2 * time.Second)
