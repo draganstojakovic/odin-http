@@ -11,6 +11,8 @@ no routing, middleware, templates, cookies/sessions or JSON. Build those in a fr
 
 Tested with Odin `dev-2026-12`.
 
+> **Status:** not production-hardened. Read [Operational boundaries](#operational-boundaries) before deploying.
+
 ## Use it from another repository
 
 ```sh
@@ -119,11 +121,19 @@ Set fields on the `Server` value before `server_listen` / `server_start`. A fiel
 | `max_pending` | 128 | accepted connections waiting for a worker before `accept` backs off |
 | `allocator` | `context.allocator` | long-lived server structures (`server_init(..., allocator)`) |
 
+## Operational boundaries
+
+- **HTTP/1.1 only** (HTTP/1.0 is tolerated). No HTTP/2 or HTTP/3.
+- **No built-in TLS.** Terminate TLS in a reverse proxy.
+- **Bounded thread-per-active-connection model:** each active connection occupies one of `worker_count` threads.
+- **A handler panic terminates the process.**
+- **On the public internet, run it behind a reverse proxy such as Caddy or Nginx** (TLS, per-IP limits, slow-client buffering).
+
 ## Concurrency model and limitations
 
 - A worker is tied to a connection while it is open, so `worker_count` bounds simultaneously active connections.
   When every worker is busy and a new connection is queued, one idle keep-alive connection (idle for at least
-  250 ms) is closed silently to free its worker, so idle browser tabs cannot starve new clients (RFC 9112 §9.8).
+  100 ms) is closed silently to free its worker, so idle browser tabs cannot starve new clients (RFC 9112 §9.8).
 - Slow clients are bounded in time (head: `read_header_timeout`; body and response: minimum 1 KiB/s after the
   grace period; lingering close: 100 ms), but many of them can still occupy all workers. There is no per-IP
   limit or connection-age cap and no reactor: put a reverse proxy in front on the open internet.
@@ -172,3 +182,9 @@ curl localhost:8080/slow &  kill -TERM <pid>   # response still completes
 ```
 
 The example handles signals through `core:sys/posix`, so it targets Linux/macOS/BSD.
+
+## License & Disclaimer
+
+Released under the [MIT License](LICENSE). The software is provided "AS IS", without warranty of any kind, and the
+authors are not liable for any claim, damages or other liability arising from its use. There is no SLA or support
+commitment. To report a vulnerability see [SECURITY.md](SECURITY.md).
