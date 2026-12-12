@@ -144,8 +144,8 @@ status_reason :: proc(s: Status) -> string {
 	return _reasons[s]
 }
 
-// 1xx, 204 and 304 never carry a message body (RFC 9110 §6.4.1).
+// 1xx, 204, 205 and 304 never carry a message body (RFC 9110 §6.4.1).
 status_forbids_body :: proc(s: Status) -> bool {
 	c := u16(s)
-	return (c >= 100 && c < 200) || c == 204 || c == 304
+	return (c >= 100 && c < 200) || c == 204 || c == 205 || c == 304
 }

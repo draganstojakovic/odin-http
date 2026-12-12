@@ -104,6 +104,7 @@ _build_head :: proc(res: ^Response, framing: Framing, body_len: int) -> []byte {
 		fmt.sbprintf(&b, "Content-Length: %s\r\n", user_cl)
 	case framing == .Chunked:
 		strings.write_string(&b, "Transfer-Encoding: chunked\r\n")
+	case req.method == .CONNECT && code / 100 == 2: // RFC 9110 §9.3.6
 	case framing == .Length && res.status != .Not_Modified:
 		fmt.sbprintf(&b, "Content-Length: %d\r\n", body_len)
 	}
@@ -166,6 +167,7 @@ response_end :: proc(res: ^Response) -> Write_Error {
 	}
 
 	body_len := len(res.body) + res._stream_len
+	if res.status == .Reset_Content {body_len = 0} // RFC 9110 §15.3.6: no content
 	head := _build_head(res, .Length, body_len)
 	if _suppressed(res) {return _send(res, head)}
 	out := make([dynamic]byte, 0, len(head) + len(res.body), res._alloc)

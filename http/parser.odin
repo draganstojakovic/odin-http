@@ -248,10 +248,11 @@ valid_host :: proc(s: string, require_port := false) -> bool {
 	if s[0] == '[' {
 		close := strings.index_byte(s, ']')
 		if close < 0 {return false}
-		for c in transmute([]byte)s[1:close] {
+		inner := s[1:close]
+		for c in transmute([]byte)inner {
 			if _, ok := hex_val(c); !ok && c != ':' && c != '.' {return false}
 		}
-		if close == 1 {return false}
+		if strings.count(inner, ":") < 2 || strings.contains(inner, ":::") {return false}
 		host = s[:close + 1]
 		rest := s[close + 1:]
 		if len(rest) > 0 {
@@ -264,19 +265,26 @@ valid_host :: proc(s: string, require_port := false) -> bool {
 			host, port, has_port = s[:colon], s[colon + 1:], true
 		}
 		if len(host) == 0 {return false}
-		for c in transmute([]byte)host {
-			switch c {
-			case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.', '_', '~', '%', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
+		for i in 0 ..< len(host) {
+			switch host[i] {
+			case '%': // must start a pct-encoded octet
+				if i + 2 >= len(host) {return false}
+				_, h1 := hex_val(host[i + 1])
+				_, h2 := hex_val(host[i + 2])
+				if !h1 || !h2 {return false}
+			case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '.', '_', '~', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=':
 			case: return false
 			}
 		}
 	}
 	if require_port && (!has_port || len(port) == 0) {return false}
 	if len(port) > 5 {return false}
+	pn := 0
 	for c in transmute([]byte)port {
 		if c < '0' || c > '9' {return false}
+		pn = pn * 10 + int(c - '0')
 	}
-	return true
+	return pn <= 65535
 }
 
 // Host check, keep-alive intent. (Body framing is added in `_resolve_framing`.)
@@ -292,7 +300,14 @@ _finish_head :: proc(req: ^Request, lim: ^Limits, trailing_bytes: int) -> Parse_
 	if hosts > 1 {return .Bad_Request}
 	if hosts == 1 && !valid_host(host_val) {return .Bad_Request}
 	if hosts == 0 && req.version == .HTTP_1_1 {return .Bad_Request}
-	if req.host == "" {req.host = host_val}
+	if req.host == "" {
+		req.host = host_val
+	} else if hosts == 1 && req.host != host_val {
+		// absolute-form: the target authority wins (RFC 9112 §3.2.2); make Host agree so handlers cannot be split
+		for &h in req.headers.list {
+			if strings.equal_fold(h.name, "host") {h.value = req.host}
+		}
+	}
 
 	closing := headers_has_token(req.headers, "connection", "close")
 	if req.version == .HTTP_1_1 {

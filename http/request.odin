@@ -54,6 +54,7 @@ Request :: struct {
 	body_kind:   Body_Kind,
 	_body:       Body_State,
 	_conn:       ^Conn,
+	_res:        ^Response, // set by serve_one; lets request_read see whether the head is already out
 }
 
 // Decode %XX escapes. Fails on malformed escapes and on a decoded NUL.

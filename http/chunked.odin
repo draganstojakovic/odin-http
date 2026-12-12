@@ -77,7 +77,7 @@ _resolve_framing :: proc(req: ^Request, lim: ^Limits, trailing_bytes: int) -> Pa
 
 	// RFC 9931: nothing may follow CONNECT / Upgrade requests until we answer. We never switch protocols,
 	// so these requests also end the connection after the response.
-	if req.method == .CONNECT || (req.version == .HTTP_1_1 && headers_has(req.headers, "upgrade")) {
+	if req.method == .CONNECT || (req.version == .HTTP_1_1 && headers_has(req.headers, "upgrade") && headers_has_token(req.headers, "connection", "upgrade")) {
 		if req.body_kind != .None && req.method == .CONNECT {return .Bad_Request}
 		if req.body_kind == .None && trailing_bytes > 0 {return .Bad_Request}
 		req.keep_alive = false
@@ -102,6 +102,7 @@ _read_line :: proc(c: ^Conn, max: int) -> (line: []byte, err: Parse_Error) {
 		data := reader_buffered(rd)
 		for i in 0 ..< len(data) {
 			if data[i] == '\n' {
+				if i > max {return nil, .Bad_Request}
 				if i == 0 || data[i - 1] != '\r' {return nil, .Bad_Request}
 				line = data[:i - 1]
 				for ch in line {
@@ -145,6 +146,7 @@ request_read :: proc(req: ^Request, buf: []byte) -> (n: int, err: Parse_Error) {
 	if req.body_kind == .None || b.state == .Done || len(buf) == 0 {return 0, .None}
 
 	if b.expect_continue && !b.continue_sent {
+		if req._res != nil && req._res._head_sent {return 0, .Io} // too late: a 100 would corrupt the response
 		b.continue_sent = true
 		if c.write_proc(c.io, transmute([]byte)string("HTTP/1.1 100 Continue\r\n\r\n")) != .None {return 0, .Io}
 	}
@@ -173,9 +175,14 @@ request_read :: proc(req: ^Request, buf: []byte) -> (n: int, err: Parse_Error) {
 		case .Size:
 			line, e := _read_line(c, 1024)
 			if e != .None {return 0, .Bad_Request if e == .Closed else e}
+			// chunk-size [ BWS ";" ext ]: extensions are ignored but must be free of control bytes
 			hex := string(line)
-			if semi := strings.index_byte(hex, ';'); semi >= 0 {hex = hex[:semi]} // extensions are ignored
-			hex = strings.trim_right(hex, " \t")
+			if semi := strings.index_byte(hex, ';'); semi >= 0 {
+				for ch in transmute([]byte)hex[semi:] {
+					if (ch < 0x20 && ch != '\t') || ch == 0x7f {return 0, .Bad_Request}
+				}
+				hex = strings.trim_right(hex[:semi], " \t")
+			}
 			if len(hex) == 0 || len(hex) > 15 {return 0, .Bad_Request}
 			size := 0
 			for ch in transmute([]byte)hex {

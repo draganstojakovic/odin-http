@@ -326,6 +326,16 @@ test_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
 		headers_set(&res.headers, "ETag", "\"x\"")
 	case "/ignore": // does not read the body
 		response_write_string(res, "ok")
+	case "/read-after-head": // streams first, then reads the body (Expect: 100-continue must not be sent mid-stream)
+		response_write_chunk(res, transmute([]byte)string("a"))
+		tmp: [8]byte
+		request_read(req, tmp[:])
+		response_write_chunk(res, transmute([]byte)string("b"))
+	case "/reset":
+		res.status = .Reset_Content
+		response_write_string(res, "ignored")
+	case "/connect-ok":
+		response_write_string(res, "")
 	case "/inject":
 		headers_set(&res.headers, "X-Bad", "a\r\nInjected: 1")
 		response_write_string(res, "ok")
@@ -481,6 +491,56 @@ test_upgrade_connect_premature_bytes :: proc(t: ^testing.T) {
 	out := run_conn("GET /ignore HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n")
 	expect_status(t, out, "HTTP/1.1 200 OK\r\n")
 	expect_contains(t, out, "Connection: close\r\n")
+}
+
+@(test)
+test_protocol_fixes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	// 100 Continue must never be injected after the response head went out
+	out := run_conn("POST /read-after-head HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+	testing.expect(t, !strings.contains(out, "100 Continue"))
+
+	// 2xx to CONNECT carries no Content-Length / Transfer-Encoding (RFC 9110 §9.3.6)
+	out = run_conn("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+	testing.expect(t, !strings.contains(out, "Content-Length") && !strings.contains(out, "Transfer-Encoding"))
+
+	// 205 never carries content
+	out = run_conn("GET /reset HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 205 Reset Content\r\n")
+	expect_contains(t, out, "Content-Length: 0\r\n")
+	testing.expect(t, !strings.contains(out, "ignored"))
+
+	// absolute-form: the target authority wins and Host is rewritten to match
+	req, err := parse_str("GET http://a.com/ HTTP/1.1\r\nHost: evil.com\r\n\r\n")
+	testing.expect_value(t, err, Parse_Error.None)
+	h, _ := headers_get(req.headers, "host")
+	testing.expect_value(t, h, "a.com")
+
+	// Upgrade without Connection: upgrade is ignored, so pipelining continues
+	out = run_conn("GET /ignore HTTP/1.1\r\nHost: a\r\nUpgrade: foo\r\n\r\nGET /ignore HTTP/1.1\r\nHost: a\r\n\r\n")
+	testing.expect_value(t, strings.count(out, "HTTP/1.1 200 OK"), 2)
+
+	// chunk-size line grammar
+	pre := "POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+	for b in ([]string{"5 \r\nhello\r\n0\r\n\r\n", "5;\x01x\r\nhello\r\n0\r\n\r\n", "5 x\r\nhello\r\n0\r\n\r\n"}) {
+		expect_status(t, run_conn(concat3(pre, b, "", "")), "HTTP/1.1 400 Bad Request\r\n")
+	}
+	for b in ([]string{"5;name=v\r\nhello\r\n0\r\n\r\n", "5 ; a\r\nhello\r\n0\r\n\r\n"}) {
+		expect_status(t, run_conn(concat3(pre, b, "", "")), "HTTP/1.1 200 OK\r\n")
+	}
+	// oversized size line already sitting in the buffer is still rejected
+	big := strings.repeat("a", 2000, context.temp_allocator)
+	expect_status(t, run_conn(concat3(pre, "5;", big, "\r\nhello\r\n0\r\n\r\n")), "HTTP/1.1 400 Bad Request\r\n")
+
+	// Host: port range, pct-encoding, IPv6 shape
+	for bad in ([]string{"a:99999", "a%zz", "[:::]", "[1.2]", "a:123456"}) {
+		expect_err(t, concat3("GET / HTTP/1.1\r\nHost: ", bad, "\r\n\r\n", ""), .Bad_Request)
+	}
+	for ok in ([]string{"a:65535", "a%41", "[::ffff:1.2.3.4]:80"}) {
+		_, e := parse_str(concat3("GET / HTTP/1.1\r\nHost: ", ok, "\r\n\r\n", ""))
+		testing.expect_value(t, e, Parse_Error.None)
+	}
 }
 
 // ---- responses ---------------------------------------------------------------------------------
@@ -751,6 +811,32 @@ test_tcp_timeouts :: proc(t: ^testing.T) {
 	n, _ := net.recv_tcp(sock, buf[:])
 	testing.expect_value(t, n, 0)
 	testing.expect(t, time.tick_diff(start, time.tick_now()) < 1500 * time.Millisecond)
+	net.close(sock)
+	shutdown(&ts.srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
+
+// Slow-POST: a client trickling 1 byte per interval must not hold a worker for the whole body.
+@(test)
+test_tcp_slow_post_cut_off :: proc(t: ^testing.T) {
+	ts: Test_Server
+	start_test_server(&ts, proc(s: ^Server) {s.read_timeout = 300 * time.Millisecond})
+	sock := dial(&ts)
+	send_str(sock, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n")
+	start := time.tick_now()
+	cut := false
+	for _ in 0 ..< 40 { // each gap is under read_timeout, the total is far over it
+		send_str(sock, "a")
+		time.sleep(100 * time.Millisecond)
+		if time.tick_diff(start, time.tick_now()) > 900 * time.Millisecond {
+			buf: [256]byte
+			net.set_option(sock, .Receive_Timeout, 20 * time.Millisecond)
+			n, _ := net.recv_tcp(sock, buf[:])
+			cut = n > 0 // server already answered instead of waiting for the full body
+			break
+		}
+	}
+	testing.expect(t, cut)
 	net.close(sock)
 	shutdown(&ts.srv, 2 * time.Second)
 	free_all(context.temp_allocator)

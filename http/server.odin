@@ -41,6 +41,7 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 
 	res: Response
 	response_init(&res, c, &req, alloc)
+	req._res = &res
 	if h.handle != nil {
 		h.handle(h.ctx, &req, &res)
 	} else {
@@ -57,7 +58,7 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 Server :: struct {
 	using limits:        Limits,
 	read_header_timeout: time.Duration, // whole request head, from its first byte
-	read_timeout:        time.Duration, // each wait for body bytes
+	read_timeout:        time.Duration, // each wait for body bytes; also the grace before the min body rate (1 KiB/s) applies
 	write_timeout:       time.Duration, // each send
 	idle_timeout:        time.Duration, // keep-alive socket waiting for the next request
 	worker_count:        int, // fixed number of handler threads (one connection each at a time)
@@ -240,7 +241,13 @@ Sock_IO :: struct {
 	valid:   bool,
 	started: time.Tick,
 	cur:     time.Duration,
+	in_body:    bool, // per request: first body read seen
+	body_start: time.Tick,
+	body_bytes: int,
 }
+
+// A body slower than this (after a read_timeout grace period) is cut off: stops 1-byte-per-interval slow-POST.
+MIN_BODY_RATE :: 1024 // bytes per second
 
 _set_recv_timeout :: proc(io: ^Sock_IO, d: time.Duration) {
 	if d != io.cur {
@@ -261,6 +268,9 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 	case .Head: limit = s.read_header_timeout
 	case .Body: limit = s.read_timeout
 	}
+	if phase == .Body && !io.in_body {
+		io.in_body, io.body_start, io.body_bytes = true, time.tick_now(), 0
+	}
 	for {
 		stopping := sync.atomic_load(&s._stopping)
 		slice := 250 * time.Millisecond
@@ -276,7 +286,14 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 		n, err := net.recv_tcp(io.sock, buf)
 		switch err {
 		case .None:
-			if phase == .Body {io.started = time.tick_now()}
+			if phase == .Body {
+				io.started = time.tick_now()
+				io.body_bytes += n
+				elapsed := time.tick_diff(io.body_start, io.started)
+				if limit > 0 && elapsed > limit && i64(io.body_bytes) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {
+					return 0, .Timeout
+				}
+			}
 			return n, .None
 		case .Timeout, .Would_Block, .Interrupted:
 			if phase == .Idle && stopping {return 0, .Closed}
@@ -314,7 +331,7 @@ _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 
 	keep := true
 	for keep {
-		io.valid = false
+		io.valid, io.in_body = false, false
 		keep = serve_one(&c, s.handler, alloc)
 		mem.free_all(alloc)
 		if sync.atomic_load(&s._stopping) {break}
