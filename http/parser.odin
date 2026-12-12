@@ -144,14 +144,8 @@ parse_head :: proc(head: []byte, lim: ^Limits, req: ^Request, allocator: Allocat
 	if e := _parse_request_line(req, lines[0], allocator); e != .None {return e}
 
 	for line in lines[1:] {
-		if len(line) == 0 {return .Bad_Request}
-		if line[0] == ' ' || line[0] == '\t' {return .Bad_Request} // obs-fold
-		colon := strings.index_byte(line, ':')
-		if colon <= 0 {return .Bad_Request}
-		name := line[:colon]
-		if !is_token(name) {return .Bad_Request} // also rejects "Name : v"
-		value := strings.trim(line[colon + 1:], " \t")
-		if !is_valid_field_value(value) {return .Bad_Request}
+		name, value, ok := parse_header_line(line)
+		if !ok {return .Bad_Request}
 		_headers_push(&req.headers, name, value)
 	}
 
@@ -307,4 +301,16 @@ _finish_head :: proc(req: ^Request, lim: ^Limits, trailing_bytes: int) -> Parse_
 		req.keep_alive = !closing && headers_has_token(req.headers, "connection", "keep-alive")
 	}
 	return _resolve_framing(req, lim, trailing_bytes)
+}
+
+// "Name: value" -> parts. Rejects obs-fold, whitespace before the colon, bad tokens and control bytes.
+parse_header_line :: proc(line: string) -> (name, value: string, ok: bool) {
+	if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {return}
+	colon := strings.index_byte(line, ':')
+	if colon <= 0 {return}
+	name = line[:colon]
+	if !is_token(name) {return}
+	value = strings.trim(line[colon + 1:], " \t")
+	if !is_valid_field_value(value) {return}
+	return name, value, true
 }

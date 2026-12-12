@@ -1,7 +1,9 @@
 #+test
 package http
 
+import "core:strings"
 import "core:testing"
+import "core:time"
 
 // ---- helpers ---------------------------------------------------------------------------------
 
@@ -295,4 +297,280 @@ test_percent_decode :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 	s, ok = percent_decode("%41")
 	testing.expect(t, ok && s == "A")
+}
+
+// ---- connection-level helpers ------------------------------------------------------------------
+
+mem_write :: proc(io: rawptr, data: []byte) -> Write_Error {
+	m := cast(^Mem_IO)io
+	append(&m.out, ..data)
+	return .None
+}
+
+// Echo handler: POST/PUT bodies come back; path /stream streams 3 chunks; /nocontent is 204; /304 is 304.
+test_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
+	switch req.path {
+	case "/stream":
+		response_write_chunk(res, transmute([]byte)string("one"))
+		response_write_chunk(res, transmute([]byte)string("two"))
+		response_write_chunk(res, transmute([]byte)string("three"))
+	case "/nocontent":
+		res.status = .No_Content
+		response_write_string(res, "ignored")
+	case "/304":
+		res.status = .Not_Modified
+		headers_set(&res.headers, "ETag", "\"x\"")
+	case "/ignore": // does not read the body
+		response_write_string(res, "ok")
+	case "/inject":
+		headers_set(&res.headers, "X-Bad", "a\r\nInjected: 1")
+		response_write_string(res, "ok")
+	case:
+		body, err := request_read_body(req)
+		if err != .None {
+			res.status = .Bad_Request
+			return
+		}
+		headers_set(&res.headers, "X-Trailers", "1" if len(req.trailers.list) > 0 else "0")
+		response_write(res, body)
+	}
+}
+
+// Feed `input` through the server loop; returns everything written.
+run_conn :: proc(input: string, step := 0, lim := DEFAULT_LIMITS) -> string {
+	io := new(Mem_IO, context.temp_allocator)
+	io.input = transmute([]byte)input
+	io.step = step
+	io.out = make([dynamic]byte, context.temp_allocator)
+	c := new(Conn, context.temp_allocator)
+	reader_init(&c.rd, mem_read, io, context.temp_allocator)
+	c.write_proc = mem_write
+	c.io = io
+	c.limits = lim
+	for serve_one(c, Handler{test_handler, nil}, context.temp_allocator) {}
+	return string(io.out[:])
+}
+
+expect_contains :: proc(t: ^testing.T, hay, needle: string, loc := #caller_location) {
+	testing.expectf(t, strings.contains(hay, needle), "missing %q in %q", needle, hay, loc = loc)
+}
+
+expect_status :: proc(t: ^testing.T, out: string, line: string, loc := #caller_location) {
+	testing.expectf(t, strings.has_prefix(out, line), "want prefix %q, got %q", line, out, loc = loc)
+}
+
+// ---- body framing ------------------------------------------------------------------------------
+
+@(test)
+test_content_length_body :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for step in ([]int{0, 1, 3}) {
+		out := run_conn("POST /e HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", step)
+		expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+		expect_contains(t, out, "Content-Length: 5\r\n")
+		expect_contains(t, out, "\r\n\r\nhello")
+	}
+}
+
+@(test)
+test_chunked_body :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	raw := "POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n" +
+	       "5;ext=1\r\nhello\r\n6 ; x\r\n world\r\nA\r\n0123456789\r\n0\r\nTrail: v\r\n\r\n"
+	for step in ([]int{0, 1, 7}) {
+		out := run_conn(raw, step)
+		expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+		expect_contains(t, out, "X-Trailers: 1\r\n")
+		expect_contains(t, out, "\r\n\r\nhello world0123456789")
+	}
+	// uppercase TE value, empty body
+	out := run_conn("POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n")
+	expect_contains(t, out, "Content-Length: 0\r\n")
+}
+
+@(test)
+test_chunked_malformed :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	pre := "POST /e HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"
+	bad := []string{
+		"zz\r\nhello\r\n0\r\n\r\n", // non-hex
+		"5\r\nhelloXX0\r\n\r\n", // bad CRLF after data
+		"5\nhello\r\n0\r\n\r\n", // bare LF
+		"\r\n0\r\n\r\n", // empty size
+		"fffffffffffffffff\r\n", // overflow-length size
+		"-1\r\n", // sign
+		"5\r\nhel", // truncated
+	}
+	for b in bad {
+		out := run_conn(concat3(pre, b, "", ""))
+		expect_status(t, out, "HTTP/1.1 400 Bad Request\r\n") // handler maps body errors to 400
+	}
+}
+
+@(test)
+test_smuggling_rejected :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	cases := []string{
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\nabcde",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4, 5\r\n\r\nabcde",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +4\r\n\r\nabcd",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4a\r\n\r\nabcd",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length:\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n",
+		"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n",
+		"POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+		"GET / HTTP/1.1\r\nHost: a\r\nX : y\r\n\r\n",
+	}
+	for c, i in cases {
+		out := run_conn(c)
+		if i != 8 {expect_status(t, out, "HTTP/1.1 400 Bad Request\r\n")}
+		expect_contains(t, out, "Connection: close\r\n")
+		testing.expectf(t, !strings.contains(out, "200 OK"), "processed %q", c)
+	}
+	// unsupported codings are 501, not smuggled through
+	expect_status(t, run_conn(cases[8]), "HTTP/1.1 501 Not Implemented\r\n")
+	// a second request hidden after a rejected one is never processed
+	out := run_conn("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\nGET /e HTTP/1.1\r\nHost: a\r\n\r\n")
+	testing.expect_value(t, strings.count(out, "HTTP/1.1"), 1)
+}
+
+@(test)
+test_limit_statuses :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	lim := DEFAULT_LIMITS
+	lim.max_request_line_bytes = 40
+	lim.max_header_bytes = 100
+	lim.max_body_bytes = 10
+	expect_status(t, run_conn("GET /aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa HTTP/1.1\r\nHost: a\r\n\r\n", 0, lim), "HTTP/1.1 414 URI Too Long\r\n")
+	expect_status(t, run_conn("GET / HTTP/1.1\r\nHost: a\r\nX: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n", 0, lim), "HTTP/1.1 431 Request Header Fields Too Large\r\n")
+	expect_status(t, run_conn("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 11\r\n\r\n01234567890", 0, lim), "HTTP/1.1 413 Content Too Large\r\n")
+	expect_status(t, run_conn("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n012345\r\n6\r\n012345\r\n0\r\n\r\n", 0, lim), "HTTP/1.1 400 Bad Request\r\n") // handler sees Body_Too_Large -> 400
+	expect_status(t, run_conn("GET / HTTP/2.0\r\nHost: a\r\n\r\n"), "HTTP/1.1 505 HTTP Version Not Supported\r\n")
+}
+
+@(test)
+test_expect_continue :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn("POST /e HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")
+	expect_status(t, out, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n")
+	expect_contains(t, out, "\r\n\r\nhi")
+	// handler that never reads the body: no 100, connection closed
+	out = run_conn("POST /ignore HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi")
+	expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+	expect_contains(t, out, "Connection: close\r\n")
+	// unknown expectation
+	expect_status(t, run_conn("POST /e HTTP/1.1\r\nHost: a\r\nExpect: magic\r\nContent-Length: 2\r\n\r\nhi"), "HTTP/1.1 417 Expectation Failed\r\n")
+}
+
+@(test)
+test_upgrade_connect_premature_bytes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	expect_status(t, run_conn("CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n"), "HTTP/1.1 400 Bad Request\r\n")
+	expect_status(t, run_conn("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\nrawbytes"), "HTTP/1.1 400 Bad Request\r\n")
+	// without premature bytes it is an ordinary request, but the connection is not kept
+	out := run_conn("GET /ignore HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: foo\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+	expect_contains(t, out, "Connection: close\r\n")
+}
+
+// ---- responses ---------------------------------------------------------------------------------
+
+@(test)
+test_keepalive_pipelining_and_drain :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn(
+		"POST /ignore HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc" + // unread body is drained
+		"GET /ignore HTTP/1.1\r\nHost: a\r\n\r\n" +
+		"GET /ignore HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n" +
+		"GET /ignore HTTP/1.1\r\nHost: a\r\n\r\n", // never served
+	)
+	testing.expect_value(t, strings.count(out, "HTTP/1.1 200 OK"), 3)
+	testing.expect_value(t, strings.count(out, "Connection: close"), 1)
+
+	// body larger than the drain limit -> close
+	lim := DEFAULT_LIMITS
+	lim.max_drain_bytes = 2
+	out = run_conn("POST /ignore HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nabcdeGET /ignore HTTP/1.1\r\nHost: a\r\n\r\n", 0, lim)
+	testing.expect_value(t, strings.count(out, "HTTP/1.1 200 OK"), 1)
+	expect_contains(t, out, "Connection: close\r\n")
+}
+
+@(test)
+test_http10_semantics :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn("GET /ignore HTTP/1.0\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 200 OK\r\n")
+	expect_contains(t, out, "Connection: close\r\n")
+	out = run_conn("GET /ignore HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET /ignore HTTP/1.0\r\n\r\n")
+	testing.expect_value(t, strings.count(out, "200 OK"), 2)
+	expect_contains(t, out, "Connection: keep-alive\r\n")
+	// streaming on 1.0 cannot be chunked: close-delimited raw body
+	out = run_conn("GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+	expect_contains(t, out, "\r\n\r\nonetwothree")
+	testing.expect(t, !strings.contains(out, "Transfer-Encoding"))
+}
+
+@(test)
+test_body_suppression :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn("HEAD /ignore HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_contains(t, out, "Content-Length: 2\r\n")
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\n"))
+	testing.expect(t, !strings.contains(out, "\r\n\r\nok"))
+
+	out = run_conn("GET /nocontent HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 204 No Content\r\n")
+	testing.expect(t, !strings.contains(out, "Content-Length") && !strings.contains(out, "ignored"))
+
+	out = run_conn("GET /304 HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_status(t, out, "HTTP/1.1 304 Not Modified\r\n")
+	expect_contains(t, out, "ETag: \"x\"\r\n")
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\n"))
+
+	// HEAD of a streaming handler: length of what would have been sent, no body
+	out = run_conn("HEAD /stream HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_contains(t, out, "Content-Length: 11\r\n")
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\n"))
+}
+
+@(test)
+test_chunked_response :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn("GET /stream HTTP/1.1\r\nHost: a\r\n\r\n")
+	expect_contains(t, out, "Transfer-Encoding: chunked\r\n")
+	testing.expect(t, !strings.contains(out, "Content-Length"))
+	testing.expect(t, strings.has_suffix(out, "\r\n\r\n3\r\none\r\n3\r\ntwo\r\n5\r\nthree\r\n0\r\n\r\n"))
+}
+
+@(test)
+test_response_header_injection_dropped :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := run_conn("GET /inject HTTP/1.1\r\nHost: a\r\n\r\n")
+	testing.expect(t, !strings.contains(out, "Injected"))
+	expect_contains(t, out, "Date: ")
+}
+
+@(test)
+test_chunked_append :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	out := make([dynamic]byte, context.temp_allocator)
+	data := make([]byte, 26, context.temp_allocator)
+	chunked_append(&out, data)
+	testing.expect(t, strings.has_prefix(string(out[:]), "1a\r\n"))
+	n := len(out)
+	chunked_append(&out, nil)
+	testing.expect_value(t, len(out), n)
+}
+
+@(test)
+test_http_date :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	s := http_date(time.unix(784111777, 0), context.temp_allocator)
+	testing.expect_value(t, s, "Sun, 06 Nov 1994 08:49:37 GMT")
 }
