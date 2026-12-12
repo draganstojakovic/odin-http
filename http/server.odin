@@ -25,6 +25,8 @@ Conn :: struct {
 	io:          rawptr,
 	limits:      Limits,
 	stopping:    ^bool, // atomic flag owned by the server; nil when unused (tests)
+	waiting:     ^int, // atomic count of accepted connections waiting for a worker; nil when unused (tests)
+	served:      int, // requests served on this connection
 	remote:      net.Endpoint,
 }
 
@@ -49,6 +51,7 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 	} else {
 		res.status = .Not_Found
 	}
+	c.served += 1
 	if response_end(&res) != .None {return false}
 	if res._close || res._close_delimited {return false}
 	return request_drain(&req, c.limits.max_drain_bytes)
@@ -75,6 +78,7 @@ Server :: struct {
 	_endpoint:           net.Endpoint,
 	_stopping:           bool,
 	_idle_free:          int, // workers blocked in _next_conn (guarded by _mu)
+	_queued:             int, // atomic mirror of len(_queue)
 	_evict:              int, // atomic: idle keep-alive connections that should be dropped for queued ones
 	_live_workers:       int,
 	_started:            bool,
@@ -144,6 +148,7 @@ server_start :: proc(s: ^Server, endpoint: net.Endpoint) -> net.Network_Error {
 	s._started = true
 	sync.atomic_store(&s._stopping, false) // allows start after shutdown
 	sync.atomic_store(&s._evict, 0)
+	sync.atomic_store(&s._queued, 0)
 	s._idle_free = 0
 	s._queue = make([dynamic]net.TCP_Socket, 0, s.max_pending)
 	s._active = make([dynamic]net.TCP_Socket, 0, s.worker_count)
@@ -227,6 +232,7 @@ _acceptor_main :: proc(t: ^thread.Thread) {
 			break
 		}
 		append(&s._queue, client)
+			sync.atomic_store(&s._queued, len(s._queue))
 		// nobody is free to take it: ask one idle keep-alive connection to give up its worker
 		if s._idle_free == 0 {sync.atomic_add(&s._evict, 1)}
 		sync.mutex_unlock(&s._mu)
@@ -248,6 +254,7 @@ _next_conn :: proc(s: ^Server) -> (sock: net.TCP_Socket, ok: bool) {
 	s._idle_free -= 1
 	sock = s._queue[0]
 	ordered_remove(&s._queue, 0)
+	sync.atomic_store(&s._queued, len(s._queue))
 	if sync.atomic_load(&s._evict) > len(s._queue) {sync.atomic_store(&s._evict, len(s._queue))} // drop stale tokens
 	append(&s._active, sock)
 	sync.cond_signal(&s._not_full)
@@ -403,6 +410,7 @@ _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 	c.io = &io
 	c.limits = s.limits
 	c.stopping = &s._stopping
+	c.waiting = &s._queued
 	c.remote, _ = net.peer_endpoint(sock)
 
 	keep := true

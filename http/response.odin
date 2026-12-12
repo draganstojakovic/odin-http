@@ -81,7 +81,7 @@ _build_head :: proc(res: ^Response, framing: Framing, body_len: int) -> []byte {
 		if _, ok := _parse_digits(user_cl); !ok {has_user_cl = false}
 	}
 
-	if !req.keep_alive || _conn_stopping(res._conn) || headers_has_token(res.headers, "connection", "close") ||
+	if !req.keep_alive || _conn_stopping(res._conn) || _conn_yield(res._conn) || headers_has_token(res.headers, "connection", "close") ||
 	   framing == .Until_Close || !request_body_reusable(req) {
 		res._close = true
 	}
@@ -211,6 +211,12 @@ http_date :: proc(t: time.Time, allocator: Allocator) -> string {
 		_date_sec = sec
 	}
 	return strings.clone(string(_date_buf[:]), allocator)
+}
+
+// Fairness: after FAIR_YIELD_REQUESTS a busy keep-alive connection hands its worker to a queued connection.
+FAIR_YIELD_REQUESTS :: 100
+_conn_yield :: proc(c: ^Conn) -> bool {
+	return c.waiting != nil && c.served >= FAIR_YIELD_REQUESTS && sync.atomic_load(c.waiting) > 0
 }
 
 _conn_stopping :: proc(c: ^Conn) -> bool {

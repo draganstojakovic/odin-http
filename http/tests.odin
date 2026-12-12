@@ -1368,3 +1368,27 @@ test_fuzz_live_server_survives :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	})
 }
+
+// A busy keep-alive connection yields its worker to a queued connection after FAIR_YIELD_REQUESTS.
+@(test)
+test_tcp_busy_connection_yields_to_queued :: proc(t: ^testing.T) {
+	srv: Server
+	server_init(&srv, Handler{net_handler, nil})
+	srv.worker_count = 1
+	testing.expect(t, server_start(&srv, net.Endpoint{net.IP4_Loopback, 0}) == nil)
+	a, _ := net.dial_tcp(server_endpoint(&srv))
+	b, _ := net.dial_tcp(server_endpoint(&srv)) // queued behind `a`
+	send_str(b, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+	time.sleep(100 * time.Millisecond) // let the acceptor queue `b`
+	closed := false
+	for _ in 0 ..< FAIR_YIELD_REQUESTS + 5 {
+		send_str(a, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+		if strings.contains(recv_response(a), "Connection: close") {closed = true;break}
+	}
+	testing.expect(t, closed, "busy connection never yielded")
+	expect_status(t, recv_response(b), "HTTP/1.1 200 OK\r\n")
+	net.close(a)
+	net.close(b)
+	shutdown(&srv, 2 * time.Second)
+	free_all(context.temp_allocator)
+}
