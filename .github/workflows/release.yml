@@ -7,7 +7,7 @@ on:
     inputs:
       tag:
         description: Existing tag to release
-        default: ${{ github.ref_name }}
+        default: ""
 
 permissions:
   contents: write
@@ -31,7 +31,7 @@ jobs:
           odin check example_app -vet -collection:lib=.
           odin test http -vet
       - name: Package
-        run: scripts/package-release.sh "$TAG" dist
+        run: bash scripts/package-release.sh "$TAG" dist
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ env.TAG }}
