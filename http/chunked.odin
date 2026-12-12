@@ -47,6 +47,7 @@ _resolve_framing :: proc(req: ^Request, lim: ^Limits, trailing_bytes: int) -> Pa
 		if count == 0 || !last_chunked || chunked_count != 1 {return .Bad_Request}
 		if count > 1 {return .Not_Implemented} // e.g. "gzip, chunked": no content-coding support
 		req.body_kind = .Chunked
+		req.content_length = -1
 		b.state = .Size
 	} else if has_cl {
 		n := -1
@@ -61,6 +62,7 @@ _resolve_framing :: proc(req: ^Request, lim: ^Limits, trailing_bytes: int) -> Pa
 		}
 		if n < 0 {return .Bad_Request}
 		if n > lim.max_body_bytes {return .Body_Too_Large}
+		req.content_length = i64(n)
 		if n > 0 {
 			req.body_kind = .Fixed
 			b.state = .Data
@@ -146,7 +148,7 @@ request_read :: proc(req: ^Request, buf: []byte) -> (n: int, err: Parse_Error) {
 	if req.body_kind == .None || b.state == .Done || len(buf) == 0 {return 0, .None}
 
 	if b.expect_continue && !b.continue_sent {
-		if req._res != nil && req._res._head_sent {return 0, .Io} // too late: a 100 would corrupt the response
+		if req._res != nil && req._res.headers_sent {return 0, .Io} // too late: a 100 would corrupt the response
 		b.continue_sent = true
 		if c.write_proc(c.io, transmute([]byte)string("HTTP/1.1 100 Continue\r\n\r\n")) != .None {return 0, .Io}
 	}
@@ -234,6 +236,7 @@ req_remaining_budget :: proc(c: ^Conn, b: ^Body_State) -> int {
 // The body lives in `allocator`, by default the request's arena (valid until the handler returns).
 request_read_body :: proc(req: ^Request, allocator := Allocator{}) -> (body: []byte, err: Parse_Error) {
 	if req.body_kind == .None {return nil, .None}
+	if req.body != nil {return req.body, .None}
 	allocator := allocator
 	if allocator.procedure == nil {allocator = req._alloc}
 	if allocator.procedure == nil {allocator = context.temp_allocator}
@@ -245,7 +248,9 @@ request_read_body :: proc(req: ^Request, allocator := Allocator{}) -> (body: []b
 		if n == 0 {break}
 		append(&out, ..tmp[:n])
 	}
-	return out[:], .None
+	req.body = out[:]
+	if req.body == nil {req.body = {}} // an empty chunked body is still "read"
+	return req.body, .None
 }
 
 // Discard whatever is left of the body so the connection can be reused.

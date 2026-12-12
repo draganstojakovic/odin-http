@@ -2,6 +2,8 @@ package http
 
 import "core:mem"
 import "core:net"
+import "core:strconv"
+import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
@@ -37,7 +39,7 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 		return false
 	}
 	req._conn = c
-	req.remote = c.remote
+	req.remote_addr = c.remote
 
 	res: Response
 	response_init(&res, c, &req, alloc)
@@ -54,8 +56,10 @@ serve_one :: proc(c: ^Conn, h: Handler, alloc: Allocator) -> (keep_alive: bool) 
 
 // ---- server ------------------------------------------------------------------------------------
 
-// Configure by assigning fields after `server_init` and before `server_start`.
+// A zero value is usable: set `address` and `handler`, call `server_listen`. Every field left at 0 gets the
+// default shown in README ("Server options"); a negative timeout means "no timeout" (byte limits must be positive).
 Server :: struct {
+	address:             string, // "host:port", ":port" (all IPv4 interfaces) or "[::1]:port"; used by `server_listen`
 	using limits:        Limits,
 	read_header_timeout: time.Duration, // whole request head, from its first byte
 	read_timeout:        time.Duration, // each wait for body bytes; also the grace before the min body rate (1 KiB/s) applies
@@ -85,15 +89,40 @@ Server :: struct {
 
 server_init :: proc(s: ^Server, handler: Handler, allocator := context.allocator) {
 	s^ = {}
-	s.limits = DEFAULT_LIMITS
-	s.read_header_timeout = 10 * time.Second
-	s.read_timeout = 30 * time.Second
-	s.write_timeout = 30 * time.Second
-	s.idle_timeout = 5 * time.Second
-	s.worker_count = 8
-	s.max_pending = 128
 	s.handler = handler
 	s.allocator = allocator
+	_apply_defaults(s)
+}
+
+// Replace every unset (0) field by its default. Idempotent; called by server_init and server_start.
+_apply_defaults :: proc(s: ^Server) {
+	if s.allocator.procedure == nil {s.allocator = context.allocator}
+	d :: proc(v: ^$T, def: T) {if v^ == 0 {v^ = def}}
+	d(&s.max_request_line_bytes, DEFAULT_LIMITS.max_request_line_bytes)
+	d(&s.max_header_bytes, DEFAULT_LIMITS.max_header_bytes)
+	d(&s.max_body_bytes, DEFAULT_LIMITS.max_body_bytes)
+	d(&s.max_drain_bytes, DEFAULT_LIMITS.max_drain_bytes)
+	d(&s.read_header_timeout, 10 * time.Second)
+	d(&s.read_timeout, 30 * time.Second)
+	d(&s.write_timeout, 30 * time.Second)
+	d(&s.idle_timeout, 5 * time.Second)
+	d(&s.worker_count, 8)
+	d(&s.max_pending, 128)
+}
+
+// Resolve `s.address` and start serving (see `server_start`). Fails with .Invalid_Argument on a bad address.
+server_listen :: proc(s: ^Server) -> net.Network_Error {
+	ep: net.Endpoint
+	if strings.has_prefix(s.address, ":") {
+		port, ok := strconv.parse_int(s.address[1:])
+		if !ok || port < 0 || port > 65535 {return net.Listen_Error.Invalid_Argument}
+		ep = {net.IP4_Any, port}
+	} else {
+		ok: bool
+		ep, ok = net.parse_endpoint(s.address)
+		if !ok {return net.Listen_Error.Invalid_Argument}
+	}
+	return server_start(s, ep)
 }
 
 // Address actually bound (useful when started on port 0).
@@ -101,10 +130,11 @@ server_endpoint :: proc(s: ^Server) -> net.Endpoint {
 	return s._endpoint
 }
 
-// Bind, then start the acceptor and the fixed worker pool. Returns immediately.
+// Bind `endpoint`, then start the acceptor and the fixed worker pool. Returns immediately.
 server_start :: proc(s: ^Server, endpoint: net.Endpoint) -> net.Network_Error {
+	_apply_defaults(s)
 	context.allocator = s.allocator
-	assert(!s._started && s.worker_count > 0 && s.max_pending > 0)
+	assert(!s._started)
 
 	listener, err := net.listen_tcp(endpoint)
 	if err != nil {return err}

@@ -180,7 +180,8 @@ _parse_request_line :: proc(req: ^Request, line: string, allocator: Allocator) -
 	if ver[5] != '1' {return .Version_Not_Supported}
 	req.version = .HTTP_1_0 if ver[7] == '0' else .HTTP_1_1 // 1.x with x>=1 is answered as 1.1
 
-	req.target = target
+	req.raw_target = target
+	req.proto_major, req.proto_minor = 1, int(ver[7] - '0') if ver[7] <= '1' else 1
 	for i in 0 ..< len(target) {
 		if target[i] <= ' ' || target[i] >= 0x7f || target[i] == '#' {return .Bad_Request}
 	}

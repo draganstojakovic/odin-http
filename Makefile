@@ -1,5 +1,6 @@
 ODIN ?= odin
 BIN  := build/example_app
+PORT ?= 8080
 COLL := -collection:lib=.
 
 .PHONY: test check build-example run-example clean

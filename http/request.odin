@@ -39,7 +39,9 @@ Request :: struct {
 	method:      Method,
 	method_raw:  string,
 	version:     Version,
-	target:      string, // exactly as received
+	proto_major: int, // 1
+	proto_minor: int, // 0 or 1
+	raw_target:  string, // exactly as received
 	target_form: Target_Form,
 	raw_path:    string, // still percent-encoded, no query
 	path:        string, // percent-decoded (not dot-segment normalised)
@@ -48,7 +50,9 @@ Request :: struct {
 	headers:     Headers,
 	trailers:    Headers, // populated once a chunked body has been fully read
 	keep_alive:  bool, // client intent; the server may still close
-	remote:      net.Endpoint,
+	remote_addr: net.Endpoint,
+	content_length: i64, // declared body size; 0 when there is no body, -1 for a chunked body (size unknown)
+	body:        []byte, // nil until `request_read_body` is called, then the cached whole body
 
 	// body framing (managed by the library; use `request_read_body` / `request_read`)
 	body_kind:   Body_Kind,

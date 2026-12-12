@@ -3,7 +3,6 @@
 package main
 
 import "core:fmt"
-import "core:net"
 import "core:os"
 import "core:strconv"
 import "core:sync"
@@ -48,6 +47,12 @@ handle :: proc(ctx: rawptr, req: ^http.Request, res: ^http.Response) {
 		case:
 			method_not_allowed(res, "POST, HEAD")
 		}
+	case "/whoami":
+		if req.method != .GET {method_not_allowed(res, "GET");return}
+		whoami(req, res)
+	case "/upload":
+		if req.method != .POST {method_not_allowed(res, "POST");return}
+		upload(req, res)
 	case "/stream":
 		if req.method != .GET {method_not_allowed(res, "GET");return}
 		http.headers_set(&res.headers, "Content-Type", "text/plain")
@@ -101,12 +106,45 @@ headers_demo :: proc(req: ^http.Request, res: ^http.Response) {
 	}
 }
 
+// Everything a router/context needs from the request, plus what a logging middleware can read from the response.
+whoami :: proc(req: ^http.Request, res: ^http.Response) {
+	http.headers_set(&res.headers, "Content-Type", "text/plain")
+	http.response_write_string(
+		res,
+		fmt.tprintf(
+			"method: %v (%s)\nproto: HTTP/%d.%d\nraw_target: %s\nraw_path: %s\npath: %s\nraw_query: %s\nhost: %s\nremote_addr: %v\ncontent_length: %d\nkeep_alive: %v\n" +
+			"status so far: %d, headers_sent: %v, bytes_written: %d\n",
+			req.method, req.method_raw, req.proto_major, req.proto_minor, req.raw_target, req.raw_path, req.path,
+			req.raw_query, req.host, req.remote_addr, req.content_length, req.keep_alive,
+			http.response_status_code(res), res.headers_sent, res.bytes_written,
+		),
+	)
+}
+
+// Streams the request body in small reads (no whole-body buffering) and reports its size and any trailers.
+upload :: proc(req: ^http.Request, res: ^http.Response) {
+	buf: [1024]byte
+	total := 0
+	for {
+		n, err := http.request_read(req, buf[:])
+		if err != .None {
+			status, ok := http.parse_error_status(err)
+			res.status = status if ok else .Bad_Request
+			return
+		}
+		if n == 0 {break}
+		total += n
+	}
+	http.headers_set(&res.headers, "Content-Type", "text/plain")
+	http.response_write_string(res, fmt.tprintf("received %d bytes, %d trailers\n", total, len(req.trailers.list)))
+}
+
 echo :: proc(req: ^http.Request, res: ^http.Response) {
 	// Fixed-length or chunked bodies read the same way; `Expect: 100-continue` is answered on first read.
 	body, err := http.request_read_body(req)
 	if err != .None {
-		res.status, _ = http.parse_error_status(err)
-		if res.status == {} {res.status = .Bad_Request}
+		status, ok := http.parse_error_status(err)
+		res.status = status if ok else .Bad_Request // e.g. 413 when the body exceeds max_body_bytes
 		return
 	}
 	http.headers_set(&res.headers, "Content-Type", "application/octet-stream")
@@ -128,9 +166,14 @@ main :: proc() {
 		name    = "odin-http example",
 		started = time.now(),
 	}
-	server: http.Server
-	http.server_init(&server, http.Handler{handle = handle, ctx = &app})
-	if err := http.server_start(&server, net.Endpoint{net.IP4_Loopback, port}); err != nil {
+	// A zero-value Server is fine: every unset field gets a safe default. Only the interesting ones are set here.
+	server := http.Server {
+		address       = fmt.tprintf("127.0.0.1:%d", port),
+		handler       = http.Handler{handle = handle, ctx = &app},
+		max_body_bytes = 1024 * 1024, // 413 above 1 MiB (try POSTing more to /echo)
+		worker_count  = 4,
+	}
+	if err := http.server_listen(&server); err != nil {
 		fmt.eprintln("listen failed:", err)
 		os.exit(1)
 	}

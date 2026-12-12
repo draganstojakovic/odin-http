@@ -1146,3 +1146,92 @@ test_tcp_handler_may_free_temp_allocator :: proc(t: ^testing.T) {
 	shutdown(&ts.srv, 2 * time.Second)
 	free_all(context.temp_allocator)
 }
+
+// ---- API surface / defaults --------------------------------------------------------------------
+
+@(test)
+test_request_exposes_router_fields :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	req, err := parse_str("POST /p%20q?a=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 3\r\n\r\n")
+	testing.expect_value(t, err, Parse_Error.None)
+	testing.expect_value(t, req.raw_target, "/p%20q?a=1")
+	testing.expect_value(t, req.proto_major, 1)
+	testing.expect_value(t, req.proto_minor, 1)
+	testing.expect_value(t, req.content_length, i64(3))
+	req, err = parse_str("GET / HTTP/1.0\r\n\r\n")
+	testing.expect_value(t, req.proto_minor, 0)
+	testing.expect_value(t, req.content_length, i64(0))
+	req, err = parse_str("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n")
+	testing.expect_value(t, req.content_length, i64(-1)) // unknown (chunked)
+}
+
+Inspect_Ctx :: struct {
+	pre_sent:     bool,
+	pre_written:  int,
+	post_sent:    bool,
+	post_written: int,
+	body_same:    bool,
+	body_field:   string,
+}
+
+inspect_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {
+	ic := cast(^Inspect_Ctx)ctx
+	switch req.path {
+	case "/body":
+		b, _ := request_read_body(req)
+		b2, _ := request_read_body(req) // a second call must be harmless and identical
+		ic.body_same = string(b) == string(b2)
+		ic.body_field = string(req.body)
+		response_write_string(res, ic.body_field)
+	case:
+		ic.pre_sent, ic.pre_written = res.headers_sent, res.bytes_written
+		response_write_chunk(res, transmute([]byte)string("abc"))
+		ic.post_sent, ic.post_written = res.headers_sent, res.bytes_written
+	}
+}
+
+@(test)
+test_response_inspection_and_body_field :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ic: Inspect_Ctx
+	io := new(Mem_IO, context.temp_allocator)
+	io.input = transmute([]byte)string("POST /body HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhiGET /x HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+	io.out = make([dynamic]byte, context.temp_allocator)
+	c := new(Conn, context.temp_allocator)
+	reader_init(&c.rd, mem_read, io, context.temp_allocator)
+	c.write_proc, c.io, c.limits = mem_write, io, DEFAULT_LIMITS
+	for serve_one(c, Handler{inspect_handler, &ic}, context.temp_allocator) {}
+	out := string(io.out[:])
+	expect_contains(t, out, "\r\n\r\nhi")
+	testing.expect_value(t, strings.count(out, "HTTP/1.1 200 OK"), 2)
+	testing.expect(t, ic.body_same)
+	testing.expect_value(t, ic.body_field, "hi")
+	testing.expect(t, !ic.pre_sent && ic.pre_written == 0)
+	testing.expect(t, ic.post_sent && ic.post_written > 3)
+	testing.expect_value(t, response_status_code(&Response{status = .Created}), 201)
+}
+
+@(test)
+test_zero_value_server_gets_safe_defaults :: proc(t: ^testing.T) {
+	srv := Server{address = "127.0.0.1:0", handler = Handler{net_handler, nil}}
+	testing.expect(t, server_listen(&srv) == nil)
+	sock, derr := net.dial_tcp(server_endpoint(&srv))
+	testing.expect(t, derr == nil)
+	net.set_option(sock, .Receive_Timeout, 2 * time.Second)
+	send_str(sock, "POST /echo HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi")
+	out := recv_response(sock)
+	expect_status(t, out, "HTTP/1.1 200 OK")
+	expect_contains(t, out, "\r\n\r\nhi")
+	net.close(sock)
+	testing.expect(t, srv.worker_count > 0 && srv.max_pending > 0)
+	testing.expect(t, srv.read_header_timeout > 0 && srv.read_timeout > 0 && srv.write_timeout > 0 && srv.idle_timeout > 0)
+	testing.expect(t, srv.max_header_bytes > 0 && srv.max_request_line_bytes > 0 && srv.max_body_bytes > 0 && srv.max_drain_bytes > 0)
+	shutdown(&srv, 2 * time.Second)
+
+	bad := Server{address = "not an address", handler = Handler{net_handler, nil}}
+	testing.expect(t, server_listen(&bad) != nil)
+	any := Server{address = ":0", handler = Handler{net_handler, nil}}
+	testing.expect(t, server_listen(&any) == nil)
+	shutdown(&any, 2 * time.Second)
+	free_all(context.temp_allocator)
+}

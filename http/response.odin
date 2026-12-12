@@ -7,14 +7,15 @@ import "core:time"
 
 // What a handler fills in. Header strings are cloned into the per-request allocator.
 Response :: struct {
-	status:      Status,
-	headers:     Headers,
-	body:        [dynamic]byte, // buffered body; Content-Length is computed automatically
+	status:        Status,
+	headers:       Headers,
+	body:          [dynamic]byte, // buffered body; Content-Length is computed automatically
+	headers_sent:  bool, // status line + headers are on the wire: status/headers can no longer change
+	bytes_written: int, // every byte handed to the transport so far (head + body framing included)
 
 	_conn:       ^Conn,
 	_req:        ^Request,
 	_alloc:      Allocator,
-	_head_sent:  bool,
 	_chunked:    bool,
 	_close_delimited: bool,
 	_ended:      bool,
@@ -29,6 +30,11 @@ response_init :: proc(res: ^Response, conn: ^Conn, req: ^Request, allocator: All
 	res._conn, res._req, res._alloc = conn, req, allocator
 	headers_init(&res.headers, allocator)
 	res.body = make([dynamic]byte, allocator)
+}
+
+// Numeric status for logging middleware (`res.status` is the typed enum).
+response_status_code :: proc(res: ^Response) -> int {
+	return int(u16(res.status))
 }
 
 response_write :: proc(res: ^Response, data: []byte) {
@@ -52,6 +58,7 @@ _send :: proc(res: ^Response, data: []byte) -> Write_Error {
 		res._close = true
 		return e
 	}
+	res.bytes_written += len(data)
 	return .None
 }
 
@@ -129,12 +136,12 @@ response_write_chunk :: proc(res: ^Response, data: []byte) -> Write_Error {
 		return .None
 	}
 	out := make([dynamic]byte, res._alloc)
-	if !res._head_sent {
+	if !res.headers_sent {
 		res._chunked = res._req.version == .HTTP_1_1
 		res._close_delimited = !res._chunked
 		head := _build_head(res, .Chunked if res._chunked else .Until_Close, 0)
 		append(&out, ..head)
-		res._head_sent = true
+		res.headers_sent = true
 	}
 	payload := data
 	if len(res.body) > 0 {
@@ -156,7 +163,7 @@ response_end :: proc(res: ^Response) -> Write_Error {
 	if res._ended {return .None if !res._failed else .Other}
 	res._ended = true
 
-	if res._head_sent {
+	if res.headers_sent {
 		out := make([dynamic]byte, res._alloc)
 		if len(res.body) > 0 {
 			if res._chunked {chunked_append(&out, res.body[:])} else {append(&out, ..res.body[:])}
@@ -169,6 +176,7 @@ response_end :: proc(res: ^Response) -> Write_Error {
 	body_len := len(res.body) + res._stream_len
 	if res.status == .Reset_Content {body_len = 0} // RFC 9110 §15.3.6: no content
 	head := _build_head(res, .Length, body_len)
+	res.headers_sent = true
 	if _suppressed(res) {return _send(res, head)}
 	out := make([dynamic]byte, 0, len(head) + len(res.body), res._alloc)
 	append(&out, ..head)
