@@ -285,6 +285,7 @@ Sock_IO :: struct {
 	valid:   bool,
 	started: time.Tick,
 	cur:     time.Duration,
+	evicted:    bool, // connection ended by eviction/idle timeout/shutdown: nothing left to drain
 	in_body:    bool, // per request: first body read seen
 	body_start: time.Tick,
 	body_bytes: int,
@@ -294,7 +295,7 @@ Sock_IO :: struct {
 MIN_BODY_RATE :: 1024 // bytes per second
 
 // An idle keep-alive connection is never evicted before this age, so quick follow-up requests still reuse it.
-IDLE_EVICT_FLOOR :: 250 * time.Millisecond
+IDLE_EVICT_FLOOR :: 100 * time.Millisecond
 
 _set_recv_timeout :: proc(io: ^Sock_IO, d: time.Duration) {
 	if d != io.cur {
@@ -323,11 +324,11 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 		slice := 250 * time.Millisecond
 		if limit > 0 {
 			remaining := limit - time.tick_diff(io.started, time.tick_now())
-			if remaining <= 0 {return 0, .Timeout}
+			if remaining <= 0 {io.evicted = phase == .Idle;return 0, .Timeout}
 			slice = min(slice, remaining)
 		}
 		if phase == .Idle && stopping {slice = 5 * time.Millisecond} // one last look for a request already sent
-		if phase == .Idle {slice = min(slice, 50 * time.Millisecond)} // poll for eviction tokens
+		if phase == .Idle {slice = min(slice, 10 * time.Millisecond)} // poll for eviction tokens
 		slice = max(slice, time.Millisecond)
 		_set_recv_timeout(io, slice)
 
@@ -345,10 +346,10 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 			return n, .None
 		case .Timeout, .Would_Block, .Interrupted:
 			if phase == .Idle {
-				if stopping {return 0, .Closed}
+				if stopping {io.evicted = true;return 0, .Closed}
 				if time.tick_diff(io.started, time.tick_now()) >= IDLE_EVICT_FLOOR {
 					if tok := sync.atomic_load(&s._evict); tok > 0 {
-						if _, won := sync.atomic_compare_exchange_strong(&s._evict, tok, tok - 1); won {return 0, .Closed}
+						if _, won := sync.atomic_compare_exchange_strong(&s._evict, tok, tok - 1); won {io.evicted = true;return 0, .Closed}
 					}
 				}
 			}
@@ -408,6 +409,8 @@ _serve_socket :: proc(s: ^Server, sock: net.TCP_Socket, alloc: Allocator) {
 		free_all(context.temp_allocator) // handlers may use temp memory freely; it never carries over
 		if sync.atomic_load(&s._stopping) {break}
 	}
+
+	if io.evicted {return} // a quiet keep-alive connection: no error response can be lost, skip the 100 ms linger
 
 	// Half-close and swallow a little leftover input (<= 100 ms, 64 KiB in total) so an early error response
 	// is not lost to a TCP reset, without letting a trickling client pin the worker.

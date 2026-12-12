@@ -54,6 +54,7 @@ reader_fill :: proc(rd: ^Reader, phase: Phase) -> Io_Error {
 	if rd.pos == len(rd.buf) {
 		clear(&rd.buf)
 		rd.pos = 0
+		if cap(rd.buf) > 64 * 1024 {shrink(&rd.buf, 4096)} // a big body must not pin memory for the connection's lifetime
 	} else if rd.pos >= 8192 {
 		n := copy(rd.buf[:], rd.buf[rd.pos:])
 		resize(&rd.buf, n)

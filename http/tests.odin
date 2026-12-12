@@ -639,6 +639,27 @@ test_http_date :: proc(t: ^testing.T) {
 	testing.expect_value(t, s, "Sun, 06 Nov 1994 08:49:37 GMT")
 }
 
+@(test)
+test_http_date_cache :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	a := http_date(time.unix(784111777, 0), context.temp_allocator)
+	b := http_date(time.unix(784111777, 500), context.temp_allocator) // same second: cached
+	c := http_date(time.unix(784111778, 0), context.temp_allocator) // next second: refreshed
+	testing.expect_value(t, a, b)
+	testing.expect_value(t, c, "Sun, 06 Nov 1994 08:49:38 GMT")
+}
+
+@(test)
+test_reader_shrinks_after_big_body :: proc(t: ^testing.T) {
+	rd: Reader
+	reader_init(&rd, proc(io: rawptr, buf: []byte, p: Phase) -> (int, Io_Error) {return len(buf), .None}, nil)
+	defer reader_destroy(&rd)
+	for len(rd.buf) < 256 * 1024 {reader_fill(&rd, .Body)}
+	rd.pos = len(rd.buf)
+	reader_fill(&rd, .Body)
+	testing.expect(t, cap(rd.buf) <= 64 * 1024, "buffer capacity should shrink once drained")
+}
+
 // ---- TCP integration ---------------------------------------------------------------------------
 
 net_handler :: proc(ctx: rawptr, req: ^Request, res: ^Response) {

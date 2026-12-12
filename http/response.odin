@@ -194,13 +194,23 @@ write_error_response :: proc(c: ^Conn, status: Status, allocator: Allocator) {
 	c.write_proc(c.io, transmute([]byte)s)
 }
 
+// Per-thread cache: the date string only changes once a second.
+@(thread_local) _date_sec: i64
+@(thread_local) _date_buf: [29]byte
+
 // IMF-fixdate (RFC 9110 §5.6.7), e.g. "Sun, 06 Nov 1994 08:49:37 GMT".
 http_date :: proc(t: time.Time, allocator: Allocator) -> string {
-	days := [?]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
-	months := [?]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
-	y, m, d := time.date(t)
-	hh, mm, ss := time.clock(t)
-	return fmt.aprintf("%s, %02d %s %04d %02d:%02d:%02d GMT", days[int(time.weekday(t))], d, months[int(m) - 1], y, hh, mm, ss, allocator = allocator)
+	sec := t._nsec / i64(time.Second)
+	if sec != _date_sec || _date_buf[3] != ',' {
+		days := [?]string{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"}
+		months := [?]string{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+		y, m, d := time.date(t)
+		hh, mm, ss := time.clock(t)
+		str := fmt.bprintf(_date_buf[:], "%s, %02d %s %04d %02d:%02d:%02d GMT", days[int(time.weekday(t))], d, months[int(m) - 1], y, hh, mm, ss)
+		assert(len(str) == len(_date_buf)) // years 0000-9999 always give 29 bytes
+		_date_sec = sec
+	}
+	return strings.clone(string(_date_buf[:]), allocator)
 }
 
 _conn_stopping :: proc(c: ^Conn) -> bool {
