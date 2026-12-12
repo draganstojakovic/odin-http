@@ -1257,3 +1257,114 @@ test_zero_value_server_gets_safe_defaults :: proc(t: ^testing.T) {
 	shutdown(&any, 2 * time.Second)
 	free_all(context.temp_allocator)
 }
+
+// ---- deterministic fuzz / mutation ---------------------------------------------------------------
+
+@(private = "file")
+_fz_next :: proc(s: ^u64) -> u64 { // xorshift64*, fixed seeds keep failures reproducible
+	s^ ~= s^ >> 12
+	s^ ~= s^ << 25
+	s^ ~= s^ >> 27
+	return s^ * 0x2545F4914F6CDD1D
+}
+
+@(private = "file")
+FUZZ_CORPUS := [?]string{
+	"GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+	"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello",
+	"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3;e=1\r\nabc\r\n0\r\nT: v\r\n\r\n",
+	"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi",
+	"GET http://h/a%20b?q=1 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n",
+	"CONNECT h:443 HTTP/1.1\r\nHost: h:443\r\n\r\n",
+	"GET / HTTP/1.0\r\n\r\n",
+}
+
+@(private = "file")
+_fz_mutate :: proc(src: string, rng: ^u64) -> string {
+	b := make([dynamic]byte, 0, len(src) + 16, context.temp_allocator)
+	append(&b, src)
+	for _ in 0 ..< 1 + int(_fz_next(rng) % 4) {
+		if len(b) == 0 {break}
+		i := int(_fz_next(rng) % u64(len(b)))
+		switch _fz_next(rng) % 6 {
+		case 0: b[i] ~= 1 << (_fz_next(rng) % 8)
+		case 1: b[i] = byte(_fz_next(rng))
+		case 2: ordered_remove(&b, i)
+		case 3: inject_at(&b, i, byte(_fz_next(rng)))
+		case 4: resize(&b, i) // truncate
+		case 5: inject_at(&b, i, ..transmute([]byte)string("\r\n")) // header/chunk-structure shuffling
+		}
+	}
+	return string(b[:])
+}
+
+// Thousands of mutated requests through the full in-memory pipeline (parser, framing, chunked decoder,
+// handler, response writer), whole and one byte at a time: no panic, no hang, and both read patterns agree.
+@(test)
+test_fuzz_mutated_requests :: proc(t: ^testing.T) {
+	rng: u64 = 0x9E3779B97F4A7C15
+	lim := DEFAULT_LIMITS
+	lim.max_body_bytes = 64
+	for n in 0 ..< 4000 {
+		in_ := _fz_mutate(FUZZ_CORPUS[n % len(FUZZ_CORPUS)], &rng)
+		whole := run_conn(in_, 0, lim)
+		bytewise := run_conn(in_, 1, lim)
+		// a request the reader accepted whole must not be accepted differently when it trickles in
+		if strings.has_prefix(whole, "HTTP/1.1 2") != strings.has_prefix(bytewise, "HTTP/1.1 2") {
+			testing.expectf(t, false, "read-pattern divergence for %q:\n%q\nvs\n%q", in_, whole, bytewise)
+		}
+		if n % 256 == 0 {free_all(context.temp_allocator)}
+	}
+	free_all(context.temp_allocator)
+}
+
+// Pure random bytes, and random chunk-size / extension / trailer soup after a valid chunked head.
+@(test)
+test_fuzz_random_and_chunked_soup :: proc(t: ^testing.T) {
+	rng: u64 = 0xD1B54A32D192ED03
+	lim := DEFAULT_LIMITS
+	lim.max_body_bytes = 64
+	alphabet := "0123456789abcdefABCDEFxX;=\r\n :-,\x00\xff"
+	for n in 0 ..< 3000 {
+		sb := strings.builder_make(context.temp_allocator)
+		if n % 2 == 0 {
+			strings.write_string(&sb, "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+			for _ in 0 ..< int(_fz_next(&rng) % 40) {strings.write_byte(&sb, alphabet[_fz_next(&rng) % u64(len(alphabet))])}
+		} else {
+			for _ in 0 ..< int(_fz_next(&rng) % 200) {strings.write_byte(&sb, byte(_fz_next(&rng)))}
+		}
+		out := run_conn(strings.to_string(sb), int(n % 3), lim)
+		_ = out
+		if n % 256 == 0 {free_all(context.temp_allocator)}
+	}
+	free_all(context.temp_allocator)
+}
+
+// Mutated bytes at a live server (no leaks, no crash); afterwards it must still serve a clean request.
+@(test)
+test_fuzz_live_server_survives :: proc(t: ^testing.T) {
+	with_tracking(t, proc(t: ^testing.T) {
+		ts: Test_Server
+		start_test_server(&ts)
+		rng: u64 = 0xA0761D6478BD642F
+		for n in 0 ..< 150 {
+			sock := dial(&ts)
+			in_ := _fz_mutate(FUZZ_CORPUS[n % len(FUZZ_CORPUS)], &rng)
+			send_str(sock, in_)
+			net.shutdown(sock, .Send)
+			buf: [512]byte
+			net.set_option(sock, .Receive_Timeout, 300 * time.Millisecond)
+			for {
+				got, err := net.recv_tcp(sock, buf[:])
+				if got <= 0 || err != nil {break}
+			}
+			net.close(sock)
+		}
+		sock := dial(&ts)
+		send_str(sock, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+		expect_status(t, recv_response(sock), "HTTP/1.1 200 OK\r\n")
+		net.close(sock)
+		testing.expect(t, shutdown(&ts.srv, 5 * time.Second))
+		free_all(context.temp_allocator)
+	})
+}

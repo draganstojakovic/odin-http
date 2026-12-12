@@ -287,8 +287,8 @@ Sock_IO :: struct {
 	cur:     time.Duration,
 	evicted:    bool, // connection ended by eviction/idle timeout/shutdown: nothing left to drain
 	in_body:    bool, // per request: first body read seen
-	body_start: time.Tick,
-	body_bytes: int,
+	win_start:  time.Tick, // sliding window for the minimum body rate
+	win_bytes:  int,
 }
 
 // A body slower than this (after a read_timeout grace period) is cut off: stops 1-byte-per-interval slow-POST.
@@ -317,7 +317,7 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 	case .Body: limit = s.read_timeout
 	}
 	if phase == .Body && !io.in_body {
-		io.in_body, io.body_start, io.body_bytes = true, time.tick_now(), 0
+		io.in_body, io.win_start, io.win_bytes = true, time.tick_now(), 0
 	}
 	for {
 		stopping := sync.atomic_load(&s._stopping)
@@ -337,10 +337,11 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 		case .None:
 			if phase == .Body {
 				io.started = time.tick_now()
-				io.body_bytes += n
-				elapsed := time.tick_diff(io.body_start, io.started)
-				if limit > 0 && elapsed > limit && i64(io.body_bytes) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {
-					return 0, .Timeout
+				io.win_bytes += n
+				// sliding window: bytes sent early cannot buy a later trickle
+				if elapsed := time.tick_diff(io.win_start, io.started); limit > 0 && elapsed >= limit {
+					if i64(io.win_bytes) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {return 0, .Timeout}
+					io.win_start, io.win_bytes = io.started, 0
 				}
 			}
 			return n, .None
@@ -366,20 +367,23 @@ _sock_read :: proc(rawio: rawptr, buf: []byte, phase: Phase) -> (int, Io_Error) 
 _sock_write :: proc(rawio: rawptr, data: []byte) -> Write_Error {
 	io := cast(^Sock_IO)rawio
 	limit := io.s.write_timeout
+	win_start, win_bytes := time.tick_now(), 0 // sliding window over the whole write, not per piece
 	for rest := data; len(rest) > 0; {
 		piece := rest[:min(len(rest), 16 * 1024)]
-		start := time.tick_now()
 		for off := 0; off < len(piece); {
 			n, err := net.send_tcp(io.sock, piece[off:])
 			off += n
+			win_bytes += n
 			#partial switch err {
 			case .None:
 				if n == 0 {return .Other}
 			case .Timeout, .Would_Block, .Interrupted:
-				elapsed := time.tick_diff(start, time.tick_now())
-				if limit > 0 && elapsed > limit && i64(off) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {return .Timeout}
 			case .Connection_Closed, .Not_Connected: return .Closed
 			case: return .Other
+			}
+			if elapsed := time.tick_diff(win_start, time.tick_now()); limit > 0 && elapsed >= limit {
+				if i64(win_bytes) * i64(time.Second) < i64(elapsed) * MIN_BODY_RATE {return .Timeout}
+				win_start, win_bytes = time.tick_now(), 0
 			}
 		}
 		rest = rest[len(piece):]
